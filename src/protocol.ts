@@ -33,6 +33,7 @@ declare module 'orca' {
     'updater.snapshot': { output: Snapshot }
     'updater.run': { output: { accepted: boolean; snapshot: Snapshot } }
     'updater.refresh': { output: Snapshot }
+    'updater.configure': { input: { automaticEnabled: boolean }; output: Snapshot }
   }
   interface PluginPanelEvents {
     'updater.changed': Snapshot

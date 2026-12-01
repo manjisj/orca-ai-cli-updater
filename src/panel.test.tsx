@@ -57,6 +57,10 @@ test('연결 실패를 보여주고 새로고침으로 복구하며 자동 재�
   view = await mount(panel, { host })
   assert.ok(view.find({ text: /결과를 불러오지 못했습니다/ }))
   assert.equal(JSON.stringify(view.tree()).includes('PRIVATE-DETAIL'), false)
+  const loading = view.find({ type: 'Button', text: '자동 실행' })
+  assert.equal(loading?.props.disabled, true)
+  assert.equal(view.find({ type: 'Button', text: '자동 실행 켜짐' }), null)
+  assert.equal(view.find({ type: 'Button', text: '자동 실행 꺼짐' }), null)
   await view.press({ text: '새로고침' })
   assert.ok(view.find({ text: '0.166.0 → 0.167.0' }))
   assert.equal(runs, 0)
@@ -121,4 +125,40 @@ test('요청 중 패널을 닫고 다시 열면 버튼이 복구되고 이전 �
     view.unmount()
     view = undefined
   }
+})
+
+test('자동 업데이트 토글은 설정 요청을 한 번 보내고 켜짐·꺼짐 표시를 바꾼다', async () => {
+  const calls: unknown[] = []
+  const host = mockHost({ requests: {
+    'updater.snapshot': () => empty(),
+    'updater.refresh': () => empty(),
+    'updater.run': () => ({ accepted: false, snapshot: empty() }),
+    'updater.configure': (input: { automaticEnabled: boolean }) => { calls.push(input); return { ...empty(), automaticEnabled: input.automaticEnabled } }
+  } })
+  view = await mount(panel, { host })
+  assert.ok(view.find({ type: 'Button', text: '자동 실행 켜짐' }))
+  await view.press({ text: '자동 실행 켜짐' })
+  assert.deepEqual(calls, [{ automaticEnabled: false }])
+  assert.ok(view.find({ type: 'Button', text: '자동 실행 꺼짐' }))
+  assert.ok(view.find({ text: /자동 업데이트가 꺼져 있습니다/ }))
+  await view.press({ text: '자동 실행 꺼짐' })
+  assert.deepEqual(calls, [{ automaticEnabled: false }, { automaticEnabled: true }])
+  assert.ok(view.find({ type: 'Button', text: '자동 실행 켜짐' }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('자동 업데이트 설정 요청이 실패하면 오류를 보이고 표시를 바꾸지 않는다', async () => {
+  const host = mockHost({ requests: {
+    'updater.snapshot': () => empty(),
+    'updater.refresh': () => empty(),
+    'updater.run': () => ({ accepted: false, snapshot: empty() }),
+    'updater.configure': () => { throw new Error('PRIVATE-DETAIL') }
+  } })
+  view = await mount(panel, { host })
+  await view.press({ text: '자동 실행 켜짐' })
+  assert.ok(view.find({ text: /자동 업데이트 설정을 바꾸지 못했습니다/ }))
+  assert.equal(JSON.stringify(view.tree()).includes('PRIVATE-DETAIL'), false)
+  assert.ok(view.find({ type: 'Button', text: '자동 실행 켜짐' }))
 })

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PROVIDERS, assertPlainPath, childEnvironment, isWithin, samePath, parseVersion, runProcess } from './core.mjs';
+import { PROVIDERS, assertPlainPath, childEnvironment, isWithin, samePath, parseVersion, runProcess, signerOrganization } from './core.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const HOME = process.env.USERPROFILE;
@@ -35,7 +35,7 @@ export function standardRoots(home = HOME, local = LOCAL, roaming = ROAMING, env
   ].map(p => path.resolve(p)))];
 }
 
-function packageEvidence(provider, roots) {
+export function packageEvidence(provider, roots) {
   if (!provider.npm) return [];
   const found = [];
   for (const root of roots) {
@@ -93,13 +93,110 @@ export function nativeIdentity(id, executable, home = HOME, local = LOCAL) {
   throw new Error('검토되지 않은 네이티브 어댑터');
 }
 
+// A supported npm install is exactly one global package whose launcher shims all sit in the
+// npm prefix next to node_modules. Anything else (a second package, a native binary, shims in
+// another PATH folder) stays "mixed" and is skipped.
+export function npmInstall(provider, candidates, packages) {
+  if (process.platform !== 'win32' || !provider.npm || packages.length !== 1 || !candidates.length) return null;
+  const { metadata, version: packageVersion } = packages[0];
+  if (!packageVersion) return null;
+  const packageDir = path.dirname(metadata);
+  const levels = provider.npm.split('/').length;
+  const modules = path.resolve(packageDir, ...Array(levels).fill('..'));
+  if (path.basename(modules).toLowerCase() !== 'node_modules') return null;
+  const prefix = path.dirname(modules);
+  const names = new Set(provider.commands.flatMap(command => [command, `${command}.cmd`, `${command}.ps1`]));
+  if (!candidates.every(file => samePath(path.dirname(file), prefix) && names.has(path.basename(file).toLowerCase()))) return null;
+  return { manager: 'npm', packageName: provider.npm, packageDir, prefix, packageVersion, executable: candidates[0] };
+}
+
+function readPackageVersion(packageDir, name) {
+  const metadata = path.join(packageDir, 'package.json');
+  assertPlainPath(metadata);
+  if (fs.statSync(metadata).size > 128 * 1024) throw new Error('패키지 메타데이터 크기 초과');
+  const p = JSON.parse(fs.readFileSync(metadata, 'utf8'));
+  if (p.name !== name || typeof p.version !== 'string' || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(p.version)) throw new Error('패키지 메타데이터 불일치');
+  return p.version;
+}
+
+function findNode(roots) {
+  for (const root of roots) {
+    const file = path.join(root, 'node.exe');
+    try { if (fs.statSync(file).isFile()) return file; } catch { /* Keep looking along PATH order. */ }
+  }
+  throw new Error('Node.js를 찾지 못함');
+}
+
+// npm moves the old package to a hidden sibling `.<name>-<8 chars>` and tries to delete it;
+// a running executable blocks that, so it stays behind. Best effort only: anything still in
+// use fails to delete and is kept, and nothing outside those exact sibling names is touched.
+export function cleanupNpmTrash(provider) {
+  const result = { removed: 0, kept: 0 };
+  try {
+    if (provider.manager !== 'npm' || !provider.packageDir) return result;
+    const parent = path.dirname(provider.packageDir);
+    const name = path.basename(provider.packageDir).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`^\\.${name}-[A-Za-z0-9_-]{6,12}$`);
+    assertPlainPath(parent);
+    for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !pattern.test(entry.name)) continue;
+      const target = path.join(parent, entry.name);
+      if (!isWithin(target, parent) || samePath(target, provider.packageDir)) continue;
+      try { fs.rmSync(target, { recursive: true, force: true }); } catch { /* In use or protected: keep. */ }
+      if (fs.existsSync(target)) result.kept++; else result.removed++;
+    }
+  } catch { /* Cleanup never changes the update result. */ }
+  return result;
+}
+
+export async function verifyNpm(provider) {
+  try {
+    const item = PROVIDERS.find(p => p.id === provider.id);
+    const roots = standardRoots();
+    const found = npmInstall(item, discover(item, roots), packageEvidence(item, roots));
+    if (!found || !samePath(found.packageDir, provider.packageDir)) throw new Error('npm 설치 구성 변경 또는 불일치');
+    assertPlainPath(found.packageDir);
+    assertPlainPath(found.prefix);
+    await validateWindowsPath(found.packageDir);
+    const nodeExecutable = findNode(roots);
+    const node = await platform('Inspect', nodeExecutable);
+    if (!node.signatureValid || !signerOrganization(node.signer, 'OpenJS Foundation') || !Array.isArray(node.reparsePaths) || node.reparsePaths.length) throw new Error('Node.js 서명 또는 경로 불일치');
+    const npmCli = path.join(path.dirname(nodeExecutable), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    assertPlainPath(npmCli);
+    if (!fs.statSync(npmCli).isFile()) throw new Error('npm 실행 파일 없음');
+    const value = readPackageVersion(found.packageDir, item.npm);
+    // Reread after the Node.js inspection; do not trust a stale physical target.
+    if (readPackageVersion(found.packageDir, item.npm) !== value) throw new Error('검사 중 패키지 변경');
+    return { ...provider, ...found, nodeExecutable, npmCli, realPath: found.packageDir, version: value, eligible: true, nativeSelfUpdate: false, reason: '검토된 npm 전역 설치 및 Node.js 서명 확인', signer: 'OpenJS Foundation (Node.js)' };
+  } catch {
+    return { ...provider, eligible: false, reason: 'npm 전역 설치 경로·패키지 메타데이터·Node.js 서명 검증 실패' };
+  }
+}
+
 export async function version(provider) {
   const result = await runProcess(provider.executable, ['--version'], { timeoutMs: 15000, maxBytes: 4096, cwd: HERE });
   return result.code === 0 && !result.timedOut && !result.capped ? parseVersion(result.output, provider.id) : null;
 }
 
+// The exact process an update runs. Native CLIs update themselves; npm installs run the
+// signed Node.js with npm's own entry script against the install's own prefix.
+export function updateCommand(provider) {
+  if (provider.manager === 'npm') {
+    if (provider.eligible !== true || !path.isAbsolute(provider.nodeExecutable ?? '') || !path.isAbsolute(provider.npmCli ?? '') || !path.isAbsolute(provider.prefix ?? '') || !provider.packageName) throw new Error('검증된 npm 설치 필요');
+    return { executable: provider.nodeExecutable, timeoutMs: 420000, args: [provider.npmCli, 'install', '-g', '--prefix', provider.prefix, `${provider.packageName}@latest`, '--no-audit', '--no-fund', '--no-update-notifier', '--loglevel=error'] };
+  }
+  return { executable: provider.executable, timeoutMs: 180000, args: ['update'] };
+}
+
 export function updateEnvironment(provider, source = process.env) {
   const env = childEnvironment(source);
+  if (provider.manager === 'npm') {
+    if (provider.eligible !== true || !path.isAbsolute(provider.nodeExecutable ?? '')) throw new Error('검증된 npm 설치 필요');
+    // Lifecycle scripts may call `node`; give them only the verified Node.js folder.
+    env.PATH += `${path.delimiter}${path.dirname(provider.nodeExecutable)}`;
+    env.NO_UPDATE_NOTIFIER = '1';
+    return env;
+  }
   if (provider.id === 'claude') {
     // Native Claude diagnoses its own bin directory in PATH. Keep system tools
     // first and never inherit the parent's PATH or managed account variables.
@@ -113,6 +210,10 @@ export function updateEnvironment(provider, source = process.env) {
 }
 
 export async function verify(provider) {
+  return provider.manager === 'npm' ? verifyNpm(provider) : verifyNative(provider);
+}
+
+async function verifyNative(provider) {
   try {
     const identity = nativeIdentity(provider.id, provider.executable);
     const signature = await platform('Inspect', provider.executable);
@@ -132,7 +233,7 @@ export async function verify(provider) {
 export async function scan() {
   const roots = standardRoots();
   const providers = [];
-  // Only the two user-selected native CLIs are inventory/update targets.
+  // Only the two user-selected CLIs (native or single npm global install) are inventory/update targets.
   for (const item of PROVIDERS.filter(p => p.id === 'codex' || p.id === 'claude')) {
     const candidates = discover(item, roots);
     const packages = packageEvidence(item, roots);
@@ -144,8 +245,10 @@ export async function scan() {
       if (['codex', 'claude'].includes(item.id) && executable) {
         let identities = [];
         try { identities = [...new Set(candidates.map(p => fs.realpathSync(p).toLowerCase()))]; } catch { /* Fail closed. */ }
+        const npm = npmInstall(item, candidates, packages);
         if (identities.length === 1 && !packages.length) provider = await verify(provider);
-        else provider.reason = '중복·혼합 또는 불명확한 설치: 단일 네이티브 대상 확인 필요';
+        else if (npm) provider = await verify({ ...provider, ...npm });
+        else provider.reason = '중복·혼합 또는 불명확한 설치: 단일 네이티브 또는 단일 npm 전역 설치 확인 필요';
       }
     }
     providers.push(provider);

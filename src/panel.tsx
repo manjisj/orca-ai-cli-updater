@@ -50,6 +50,18 @@ async function run(): Promise<void> {
   } finally { if (isCurrent(mount)) set(pending, false) }
 }
 
+async function setAutomatic(enabled: boolean): Promise<void> {
+  if (read(pending) || !read(snapshot)) return
+  const mount = activeMount
+  if (!isCurrent(mount)) return
+  const version = eventVersion
+  set(pending, true)
+  set(error, null)
+  try { accept(await plugin.request('updater.configure', { automaticEnabled: enabled }), mount, version) }
+  catch { if (isCurrent(mount)) set(error, '자동 업데이트 설정을 바꾸지 못했습니다. 새로고침으로 현재 상태를 확인하세요.') }
+  finally { if (isCurrent(mount)) set(pending, false) }
+}
+
 export function setup(ctx: PanelContext): () => void {
   const mount = ++mountGeneration
   activeMount = mount
@@ -112,6 +124,7 @@ export default function Panel() {
     <Row gap="sm" wrap>
       <Button icon="play" disabled={!value || value.busy || waiting} onPress={run}>지금 실행</Button>
       <Button variant="outline" icon="refresh" disabled={waiting} onPress={refresh}>새로고침</Button>
+      <Button variant="outline" tone={!value ? 'neutral' : value.automaticEnabled ? 'success' : 'neutral'} icon={!value ? 'settings' : value.automaticEnabled ? 'check' : 'pause'} tooltip={!value ? '설정을 불러오는 중입니다' : value.automaticEnabled ? '눌러서 자동 실행 끄기' : '눌러서 자동 실행 켜기'} disabled={!value || waiting} onPress={() => setAutomatic(!value?.automaticEnabled)}>{!value ? '자동 실행' : value.automaticEnabled ? '자동 실행 켜짐' : '자동 실행 꺼짐'}</Button>
     </Row>
     {issue ? <Callout tone="danger" title="연결 확인">{issue}</Callout> : null}
     {value?.message ? <Text size="sm">{value.message}</Text> : null}

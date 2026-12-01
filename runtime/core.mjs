@@ -293,7 +293,25 @@ export function finishAttempt(attempt, report, finishClock) {
   validateState(attempt.state);
 }
 
+// Counts this provider's running processes that live inside its npm package folder.
+export function runningInPackage(provider, processes) {
+  if (provider.manager !== 'npm' || !provider.packageDir) return 0;
+  let count = 0;
+  for (const p of processes) {
+    if (p.name?.toLowerCase() !== `${provider.id}.exe` || !p.path) continue;
+    let real = p.path;
+    try { real = fs.realpathSync(p.path); } catch { /* Conservative lexical comparison follows. */ }
+    if (isWithin(real, provider.packageDir) || isWithin(p.path, provider.packageDir)) count++;
+  }
+  return count;
+}
+
 export function busyReason(provider, processes) {
+  // npm swaps the package folder by renaming it, which Windows allows for a running
+  // executable; the old copy keeps running and only its backup cannot be deleted (checked
+  // 2026-12-01 with npm 10.9.3 on a temporary prefix). So a running npm CLI is not a reason to
+  // skip. Sessions already open keep the old version until they are restarted.
+  if (provider.manager === 'npm') return null;
   for (const p of processes) {
     if (p.name?.toLowerCase() !== `${provider.id}.exe`) continue;
     if (!p.path) return '동일 이름 프로세스 경로 확인 불가: 사용 중으로 보류';
@@ -392,6 +410,19 @@ export function nativeResult(id, output, before, after) {
   return null;
 }
 
+// npm has no vendor completion sentence to match. Success needs exit code 0 plus the
+// package.json version read back from disk; a lower or rebuilt version is never success.
+export function npmOutcome(before, after, command) {
+  if (command.timedOut || command.capped) return { status: 'failed', reason: command.timedOut ? 'npm 설치 제한 시간 초과; 잠금 보존 후 복구 필요' : 'npm 출력 한도 초과; 잠금 보존 후 복구 필요' };
+  if (command.code !== 0 || command.launchError) return { status: 'failed', reason: `npm 설치 명령 실패(종료 코드 ${command.code ?? '확인 불가'})` };
+  const order = compareSemver(before, after);
+  if (order === null) return { status: 'failed', reason: '실제 전후 패키지 버전 비교 불가; 성공으로 기록하지 않음' };
+  if (order < 0 || (order === 0 && before !== after)) return { status: 'failed', reason: '패키지 버전 하락 또는 빌드 식별 변경; 강제 변경하지 않음' };
+  return order > 0
+    ? { status: 'updated', reason: 'npm 설치 성공 종료 코드와 패키지 버전 상승 확인' }
+    : { status: 'unchanged', reason: 'npm @latest 설치 성공 종료 코드와 동일 전후 패키지 버전 확인' };
+}
+
 export function outcome(before, after, command, id) {
   if (command.timedOut || command.capped) return { status: 'failed', reason: command.timedOut ? '업데이트 제한 시간 초과; 잠금 보존 후 복구 필요' : '업데이트 출력 한도 초과; 잠금 보존 후 복구 필요' };
   if (command.code !== 0 || command.launchError) return { status: 'failed', reason: `업데이트 명령 실패(종료 코드 ${command.code ?? '확인 불가'})` };
@@ -443,12 +474,15 @@ export async function executeBatch(providers, runtime, actions) {
       const again = await actions.runtime();
       const busyNow = busyReason(fresh, again.processes);
       if (busyNow) { row.reason = busyNow; continue; }
+      const running = runningInPackage(fresh, again.processes);
       const command = await actions.update(fresh);
       if (command.timedOut || command.capped) { actions.quarantine(); quarantined = true; }
       const after = await actions.version(fresh);
       row.after = after;
-      Object.assign(row, outcome(row.before, after, command, fresh.id));
-      row.command = { executable: fresh.executable, args: ['update'], code: command.code, timedOut: command.timedOut, capped: command.capped, outputBytes: command.bytes };
+      Object.assign(row, fresh.manager === 'npm' ? npmOutcome(row.before, after, command) : outcome(row.before, after, command, fresh.id));
+      row.command = { executable: fresh.executable, args: fresh.manager === 'npm' ? ['npm', 'install', '-g'] : ['update'], code: command.code, timedOut: command.timedOut, capped: command.capped, outputBytes: command.bytes };
+      if (row.status === 'updated' && running > 0) row.reason += `; 실행 중이던 ${running}개 프로세스는 재시작 후 새 버전 사용`;
+      if (fresh.manager === 'npm' && command.cleanup && (command.cleanup.removed > 0 || command.cleanup.kept > 0)) row.reason += `; 남은 백업 폴더 ${command.cleanup.removed}개 정리${command.cleanup.kept > 0 ? `, ${command.cleanup.kept}개는 사용 중이라 보류` : ''}`;
       // Raw vendor output is deliberately never stored, even in local detail logs.
     } catch { row.status = 'failed'; row.reason = '설치 경로·서명 또는 버전 재검사 실패'; }
   }

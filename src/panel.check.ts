@@ -11,7 +11,8 @@ const busy: Snapshot = { ...base, busy: true, message: '두 CLI의 업데이트�
 const scenario = (snapshot: Snapshot) => ({ requests: {
   'updater.snapshot': () => snapshot,
   'updater.refresh': () => snapshot,
-  'updater.run': () => ({ accepted: false, snapshot })
+  'updater.run': () => ({ accepted: false, snapshot }),
+  'updater.configure': () => snapshot
 } })
 
 export default defineCheck({ empty: scenario({ ...base, message: '첫 검사를 기다리고 있습니다.' }), success: scenario(success), failure: scenario(failure), busy: scenario(busy) })

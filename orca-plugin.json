@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "ai-cli-updater",
   "name": "AI CLI 업데이트",
-  "version": "0.2.3",
+  "version": "0.2.6",
   "description": "모델 세션 없이 Codex·Claude를 하루 한 번 업데이트하고 날짜별 결과를 보여줍니다.",
   "engines": {
     "orca": ">=1.4.248"
