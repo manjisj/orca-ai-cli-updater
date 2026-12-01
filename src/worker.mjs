@@ -63,7 +63,7 @@ return async function activate(orca) {
     return snapshot.message;
   });
   orca.commands.register('updater.run', () => controller.startManual());
-  const subscription = orca.settings.onDidChange(() => { void applyAutomatic().catch(() => orca.log('자동 실행 설정을 읽지 못했습니다.')); void applyUpdateCheck().catch(() => {}); });
+  const subscription = orca.settings.onDidChange(() => { void applyAutomatic().catch(() => orca.log('자동 실행 설정을 읽지 못했습니다.')); if (selfUpdate) { controller.suspendUpdateCheck(); void applyUpdateCheck().catch(() => {}); } });
   const dispose = () => {
     disposed = true;
     ++settingsRevision;

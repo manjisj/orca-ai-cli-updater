@@ -181,21 +181,41 @@ function childDirs(parent) {
   return fs.readdirSync(parent, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink()).map(entry => entry.name);
 }
 
-// ok:false = the journal exists but cannot be trusted (unreadable, oversized, malformed): it is
-// then neither used nor overwritten, so no retry evidence is lost.
+// ok:false = the journal exists but cannot be trusted (unreadable, oversized, or malformed in ANY
+// way, including a valid-JSON document of the wrong shape or one bad row): it is then neither used
+// nor overwritten, so no retry evidence is lost. A missing file is an empty journal.
 function readJournal(root) {
-  if (!root) return { ok: false, entries: [] };
+  const invalid = { ok: false, entries: [] };
+  if (!root) return invalid;
+  let text;
   try {
-    const value = readJson(path.join(root, BACKUP_JOURNAL), null);
-    if (value === null) return { ok: true, entries: [] };
-    if (!Array.isArray(value.entries)) return { ok: false, entries: [] };
-    const entries = value.entries.filter(entry => entry && typeof entry.path === 'string' && /^[A-Za-z]:[\\/]/.test(entry.path) && typeof entry.id === 'string' && typeof entry.parentId === 'string');
-    return { ok: true, entries };
-  } catch { return { ok: false, entries: [] }; }
+    const file = path.join(root, BACKUP_JOURNAL);
+    assertPlainPath(file);
+    if (fs.statSync(file).size > 1024 * 1024) return invalid;
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) { return error?.code === 'ENOENT' ? { ok: true, entries: [] } : invalid; }
+  try {
+    const value = JSON.parse(text);
+    if (!value || typeof value !== 'object' || value.schemaVersion !== 2 || !Array.isArray(value.entries) || value.entries.length > 1000) return invalid;
+    const identity = /^\d{1,20}:\d{1,20}$/;
+    for (const entry of value.entries) {
+      if (!entry || typeof entry !== 'object' || typeof entry.path !== 'string' || entry.path.length > 520 || !/^[A-Za-z]:[\\/]/.test(entry.path) || !identity.test(entry.id) || !identity.test(entry.parentId)) return invalid;
+    }
+    return { ok: true, entries: value.entries.map(entry => ({ path: entry.path, id: entry.id, parentId: entry.parentId })) };
+  } catch { return invalid; }
 }
 
 function writeJournal(root, entries) {
   try { atomicJson(path.join(root, BACKUP_JOURNAL), { schemaVersion: 2, entries }); return true; } catch { return false; }
+}
+
+// 'missing' | 'error' | { id } (id is null for anything that is not a plain directory), no links followed.
+function readEntry(target) {
+  try {
+    const stat = fs.lstatSync(target, { bigint: true });
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.ino === 0n) return { id: null };
+    return { id: `${stat.dev}:${stat.ino}` };
+  } catch (error) { return error?.code === 'ENOENT' ? 'missing' : 'error'; }
 }
 
 // Taken right before the npm run. null = unknown: nothing is claimed afterwards.
@@ -206,38 +226,45 @@ export function snapshotBackupParent(provider) {
     if (!plainChain(parent) || !plainChain(provider.packageDir)) return null;
     const parentId = directoryIdentity(parent), packageId = directoryIdentity(provider.packageDir);
     if (!parentId || !packageId) return null;
-    return { parent, parentId, packageId, names: new Set(childDirs(parent).map(name => name.toLowerCase())) };
+    return { parent, parentId, packageId };
   } catch { return null; }
 }
 
 // After a CLEAN npm exit: claim the sibling that carries the identity of the pre-run package folder.
+// The identity is the proof, so a reused name changes nothing. The claim is journaled BEFORE the
+// rename; if it cannot be recorded the folder is left untouched.
 export function claimNpmBackups(provider, before, root, rename = fs.renameSync) {
   const result = { claimed: 0, renamed: 0 };
   try {
-    if (!before?.names || provider.manager !== 'npm' || !provider.packageDir || !root) return result;
+    if (!before?.packageId || provider.manager !== 'npm' || !provider.packageDir || !root) return result;
     const { base, parent, npm } = backupNames(provider);
     if (!samePath(parent, before.parent) || !plainChain(parent) || directoryIdentity(parent) !== before.parentId) return result;
     const journal = readJournal(root);
     if (!journal.ok) return result;
-    const added = [];
+    const entries = [...journal.entries];
     for (const name of childDirs(parent)) {
-      if (!npm.test(name) || before.names.has(name.toLowerCase())) continue;
+      if (!npm.test(name)) continue;
       const original = path.join(parent, name);
       if (!isWithin(original, parent) || samePath(original, provider.packageDir)) continue;
       if (directoryIdentity(original) !== before.packageId) continue; // not the folder npm retired
-      const marked = path.join(parent, `${BACKUP_MARK}${base}-${randomBytes(4).toString('hex')}`);
-      let finalPath = original;
-      try { rename(original, marked); finalPath = marked; result.renamed++; } catch { /* Keep npm's name; the journal still owns it. */ }
-      added.push({ path: finalPath, id: before.packageId, parentId: before.parentId });
+      const entry = { path: original, id: before.packageId, parentId: before.parentId };
+      if (!writeJournal(root, [...entries, entry])) continue; // cannot record it: leave it alone
+      entries.push(entry);
       result.claimed++;
+      const marked = path.join(parent, `${BACKUP_MARK}${base}-${randomBytes(4).toString('hex')}`);
+      try { rename(original, marked); entry.path = marked; result.renamed++; writeJournal(root, entries); }
+      catch { /* Keep npm's name; a later sweep still finds it by the journaled path or its identity. */ }
     }
-    if (added.length) writeJournal(root, [...journal.entries, ...added]);
   } catch { /* Claiming never changes the update result. */ }
   return result;
 }
 
-// Delete only journaled folders whose identity, parent and name shape still match. Anything else is
-// left alone: a missing one is forgotten, a replaced one is not ours, an unreadable one is retried.
+// Delete only journaled folders whose identity, parent and name shape still match. Paths are built
+// from the verified parent and a single basename, never taken from the journal string. A folder that
+// was renamed after the journal was written is found again by its identity. Anything else is left
+// alone: a missing one is forgotten, a replaced one is not ours, an unreadable one is retried.
+// The journal is a plain file the same account can write: these checks guard against accidents
+// (stale entries, replaced folders, look-alike names), not against someone who forges an entry.
 export function sweepNpmBackups(provider, root, remove = fs.rmSync) {
   const result = { removed: 0, kept: 0, orphans: 0 };
   try {
@@ -250,21 +277,26 @@ export function sweepNpmBackups(provider, root, remove = fs.rmSync) {
     const keep = [], known = new Set();
     for (const entry of journal.entries) {
       if (!samePath(path.dirname(entry.path), parent)) { keep.push(entry); continue; } // another provider's folder
-      known.add(path.basename(entry.path).toLowerCase());
       const name = path.basename(entry.path);
       if (!npm.test(name) && !owned.test(name)) continue; // a shape this plugin never writes: forget it
-      if (!parentId || parentId !== entry.parentId || samePath(entry.path, provider.packageDir)) { keep.push(entry); result.kept++; continue; } // way to it unverified: do not even look
-      let stat;
-      try { stat = fs.lstatSync(entry.path, { bigint: true }); }
-      catch (error) {
-        if (error?.code === 'ENOENT') continue; // already gone
-        keep.push(entry); result.kept++; continue; // unreadable for now: retry later
+      if (!parentId || parentId !== entry.parentId) { keep.push(entry); result.kept++; known.add(name.toLowerCase()); continue; } // way to it unverified: do not even look
+      let target = path.join(parent, name);
+      let found = readEntry(target);
+      if (found === 'missing') {
+        // Renamed after the journal was written (an interrupted claim): find it again by identity.
+        let moved = null;
+        try { moved = childDirs(parent).find(candidate => owned.test(candidate) && readEntry(path.join(parent, candidate))?.id === entry.id) ?? null; } catch { moved = null; }
+        if (!moved) continue; // gone: forget the entry
+        target = path.join(parent, moved);
+        found = readEntry(target);
       }
-      if (!stat.isDirectory() || stat.isSymbolicLink() || `${stat.dev}:${stat.ino}` !== entry.id) continue; // replaced: not ours any more
-      try { remove(entry.path, { recursive: true, force: true }); } catch { /* In use or protected: retry later. */ }
-      let gone = false;
-      try { fs.lstatSync(entry.path); } catch (error) { gone = error?.code === 'ENOENT'; }
-      if (gone) result.removed++; else { keep.push(entry); result.kept++; }
+      known.add(path.basename(target).toLowerCase());
+      if (found === 'error') { keep.push(entry); result.kept++; continue; } // unreadable for now: retry later
+      if (found === 'missing' || found.id !== entry.id) continue; // replaced by something else: not ours any more
+      if (samePath(target, provider.packageDir)) { keep.push(entry); result.kept++; continue; }
+      try { remove(target, { recursive: true, force: true }); } catch { /* In use or protected: retry later. */ }
+      if (readEntry(target) === 'missing') result.removed++;
+      else { keep.push({ ...entry, path: target }); result.kept++; }
     }
     if (journal.entries.length) writeJournal(root, keep);
     // Marker-shaped folders without journal evidence are never deleted, only counted.

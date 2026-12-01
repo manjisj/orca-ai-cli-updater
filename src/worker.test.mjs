@@ -224,3 +224,39 @@ test('같은 설정값이 다시 저장돼도 새 버전 확인을 반복하지 
     assert.equal(u.checks.length, 1, '관련 없는 설정 이벤트에는 다시 확인하지 않는다');
   } finally { deactivate(); }
 });
+
+test('설정이 바뀐 뒤 다시 읽기가 실패하면 이전 허용을 쓰지 않고, 다시 읽히면 이어간다', async () => {
+  const u = updateFixture(true);
+  let failRead = false;
+  const baseGet = u.f.orca.settings.get;
+  u.f.orca.settings.get = async key => { if (key === 'updateCheckEnabled' && failRead) throw new Error('read failed'); return baseGet(key); };
+  try {
+    await createWorker(() => u.f.adapter, () => u.selfUpdate)(u.f.orca);
+    await settle();
+    assert.equal(u.checks.length, 1);
+    failRead = true;
+    u.setEnabled(false); // 실제 값은 꺼짐으로 바뀌었지만 읽지 못한다
+    await u.f.orca.settings.set('automaticEnabled', false);
+    await settle();
+    const stopped = await u.f.handlers.get('updater.checkUpdate')();
+    assert.equal(u.checks.length, 1, '읽기 실패 뒤에는 수동 요청도 이전 허용을 쓰지 못한다');
+    assert.equal(stopped.selfUpdate.state, 'unchecked');
+    failRead = false;
+    await u.f.orca.settings.set('automaticEnabled', false);
+    await settle();
+    assert.equal(u.f.handlers.get('updater.snapshot')().selfUpdate.state, 'disabled', '다시 읽은 꺼짐 값이 적용된다');
+    assert.equal(u.checks.length, 1);
+  } finally { deactivate(); }
+});
+
+test('설정을 다시 읽어 같은 값이 확인되면 화면을 되살리고 새 요청을 만들지 않는다', async () => {
+  const u = updateFixture(true);
+  try {
+    await createWorker(() => u.f.adapter, () => u.selfUpdate)(u.f.orca);
+    await settle();
+    const before = u.f.handlers.get('updater.snapshot')().selfUpdate;
+    for (let i = 0; i < 3; i++) { await u.f.orca.settings.set('automaticEnabled', false); await settle(); }
+    assert.equal(u.checks.length, 1);
+    assert.deepEqual(u.f.handlers.get('updater.snapshot')().selfUpdate, before);
+  } finally { deactivate(); }
+});

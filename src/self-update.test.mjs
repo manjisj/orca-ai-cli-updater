@@ -7,7 +7,14 @@ import { pathToFileURL } from 'node:url';
 import { SELF_UPDATE, checkSelfUpdate, createSelfUpdate, isNewer, parseRemoteVersion } from './self-update.mjs';
 
 const manifest = (extra = {}) => JSON.stringify({ id: 'ai-cli-updater', version: '0.3.0', ...extra });
-const textResponse = (body, init = {}) => ({ ok: true, headers: { get: name => (name === 'content-length' ? String(Buffer.byteLength(body)) : null) }, text: async () => body, ...init });
+const textResponse = (body, init = {}) => {
+  const bytes = new TextEncoder().encode(body);
+  return {
+    ok: true, headers: { get: name => (name === 'content-length' ? String(bytes.length) : null) },
+    body: { getReader() { let finished = false; return { read: async () => (finished ? { done: true } : (finished = true, { done: false, value: bytes })), cancel: async () => {} }; } },
+    ...init
+  };
+};
 const streamResponse = chunks => ({
   ok: true, headers: { get: () => null },
   body: { getReader() { let i = 0, cancelled = false; return { read: async () => (i < chunks.length && !cancelled ? { done: false, value: chunks[i++] } : { done: true }), cancel: async () => { cancelled = true; } }; } }
@@ -80,7 +87,7 @@ test('스트림 본문은 한도 안에서 끝까지 읽고 한도를 넘으면 
 });
 
 test('응답이 없으면 제한 시간 뒤 실패로 끝난다', async () => {
-  const fetchImpl = (url, { signal }) => new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(signal.reason)); });
+  const fetchImpl = (url, { signal }) => new Promise((resolve, reject) => { if (signal.aborted) return reject(signal.reason); signal.addEventListener('abort', () => reject(signal.reason)); });
   const started = Date.now();
   assert.deepEqual(await checkSelfUpdate({ current: '0.2.6', fetchImpl, timeoutMs: 20 }), { state: 'failed', latest: null, available: false });
   assert.ok(Date.now() - started < 2000);
@@ -129,4 +136,32 @@ test('호출자가 넘긴 취소 신호가 요청을 끊고 결과를 실패로 
     await made.check({ signal: external.signal });
     assert.ok(received instanceof AbortSignal);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('스트림이 없는 응답은 본문을 읽지 않고 거부하며, 글자 수 대신 바이트 한도를 적용한다', async () => {
+  const failed = { state: 'failed', latest: null, available: false };
+  let materialised = false;
+  const nonStream = { ok: true, headers: { get: name => (name === 'content-length' ? '1' : null) }, text: async () => { materialised = true; return 'x'.repeat(65537); } };
+  assert.deepEqual(await checkSelfUpdate({ current: '0.2.6', fetchImpl: async () => nonStream }), failed);
+  assert.equal(materialised, false, '스트림이 없으면 text()를 부르지 않는다');
+  const wide = '{"id":"ai-cli-updater","version":"0.3.0","pad":"' + '가'.repeat(30000) + '"}'; // 글자 수는 한도 아래, 바이트는 한도 위
+  assert.ok(wide.length < 65536 && Buffer.byteLength(wide) > 65536);
+  assert.deepEqual(await checkSelfUpdate({ current: '0.2.6', fetchImpl: async () => textResponse(wide, { headers: { get: () => null } }) }), failed);
+});
+
+test('AbortSignal.any가 없는 실행 환경에서도 호출자의 취소와 시간 제한이 요청을 끊는다', async () => {
+  const original = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
+  Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true, writable: true });
+  try {
+    const fetchImpl = (url, { signal }) => new Promise((resolve, reject) => { if (signal.aborted) return reject(signal.reason); signal.addEventListener('abort', () => reject(signal.reason)); });
+    const external = new AbortController();
+    const pending = checkSelfUpdate({ current: '0.2.6', fetchImpl, signal: external.signal, timeoutMs: 60000 });
+    external.abort();
+    assert.deepEqual(await pending, { state: 'failed', latest: null, available: false });
+    const started = Date.now();
+    assert.deepEqual(await checkSelfUpdate({ current: '0.2.6', fetchImpl, signal: new AbortController().signal, timeoutMs: 20 }), { state: 'failed', latest: null, available: false });
+    assert.ok(Date.now() - started < 2000, '시간 제한도 동작');
+    const already = new AbortController(); already.abort();
+    assert.deepEqual(await checkSelfUpdate({ current: '0.2.6', fetchImpl, signal: already.signal, timeoutMs: 60000 }), { state: 'failed', latest: null, available: false });
+  } finally { if (original) Object.defineProperty(AbortSignal, 'any', original); else delete AbortSignal.any; }
 });

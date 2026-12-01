@@ -21,6 +21,7 @@ export function createController({
   // request can leave before the person's choice is known.
   // updateEnabled stays null until the worker has READ the setting: no request, automatic or manual, before that.
   let updateTimer = null, updateEnabled = null, updateChecking = false, updateAbort = null;
+  let updateSeq = 0, confirmedEnabled = null, suspended = null; // request ownership, last confirmed value, saved view while the setting is re-read
   if (selfUpdate) view.selfUpdate = { current: selfUpdate.current, latest: null, available: false, checkedAt: null, state: 'unchecked' };
 
   const snapshot = () => copy(view);
@@ -187,29 +188,38 @@ export function createController({
   };
   function scheduleUpdateCheck() {
     clearUpdateTimer();
-    if (!active || !selfUpdate || !updateEnabled) return;
-    updateTimer = setTimer(() => { updateTimer = null; void checkSelfUpdate(false); }, UPDATE_INTERVAL);
+    if (!active || !selfUpdate || confirmedEnabled !== true) return;
+    updateTimer = setTimer(() => {
+      updateTimer = null;
+      if (updateEnabled === null) { scheduleUpdateCheck(); return; } // the setting is being re-read: wait another period
+      void checkSelfUpdate(false);
+    }, UPDATE_INTERVAL);
     updateTimer?.unref?.();
   }
-  // Nothing is requested until the setting has been read (updateEnabled !== null). Automatic checks
-  // need the setting on; the button is an explicit request and works with it off.
+  // Nothing is requested until the setting has been read (updateEnabled !== null). While the worker
+  // re-reads it after a change, the permission is suspended (updateEnabled === null) and a failed
+  // re-read leaves it suspended. Automatic checks need the setting on; the button is an explicit
+  // request and works with it off.
   async function checkSelfUpdate(manual) {
     if (!selfUpdate || !active || updateChecking || updateEnabled === null || (!manual && !updateEnabled)) return snapshot();
     updateChecking = true;
-    const epoch = generation;
+    const epoch = generation, run = ++updateSeq;
     const abort = new AbortController();
     updateAbort = abort;
     selfState({ state: 'checking' });
     publish();
     let result = null;
     try { result = await selfUpdate.check({ signal: abort.signal }); } catch { result = null; }
+    // stop() or a restart took over (it bumped updateSeq and reset the flags): this request owns nothing any more.
+    if (run !== updateSeq) return snapshot();
     updateChecking = false;
     if (updateAbort === abort) updateAbort = null;
     if (!active || generation !== epoch) {
-      // Stopped or restarted while the request was in flight: drop the result and do not stay "checking".
       if (view.selfUpdate.state === 'checking') selfState({ state: 'unchecked' });
       return snapshot();
     }
+    // The permission changed or is being re-read meanwhile: do not use this result.
+    if (updateEnabled === null) { selfState({ state: 'unchecked' }); publish(); return snapshot(); }
     if (!manual && !updateEnabled) { selfState({ state: 'disabled', available: false }); publish(); return snapshot(); }
     const ok = result?.state === 'ok' && typeof result.latest === 'string';
     selfState({ latest: ok ? result.latest : null, available: ok && result.available === true, checkedAt: now(), state: ok ? 'ok' : 'failed' });
@@ -217,10 +227,30 @@ export function createController({
     publish();
     return snapshot();
   }
+  // Called as soon as the setting may have changed: the old permission is not used while the new
+  // value is read. A failed read leaves this in place.
+  function suspendUpdateCheck() {
+    if (!selfUpdate || updateEnabled === null) return snapshot();
+    suspended = { enabled: updateEnabled, shown: { ...view.selfUpdate } };
+    updateEnabled = null;
+    updateAbort?.abort();
+    selfState({ state: 'unchecked' });
+    if (active) publish();
+    return snapshot();
+  }
   // Applying the value that is already in effect does nothing: no new request, no timer reset.
   function setUpdateCheckEnabled(enabled) {
     if (!selfUpdate || typeof enabled !== 'boolean' || updateEnabled === enabled) return snapshot();
+    const resume = suspended && suspended.enabled === enabled && suspended.shown.state !== 'checking' ? suspended : null;
+    suspended = null;
     updateEnabled = enabled;
+    confirmedEnabled = enabled;
+    if (resume) {
+      // The re-read confirmed the value from before: restore what was shown, no new request.
+      view.selfUpdate = { ...resume.shown };
+      if (active) publish();
+      return snapshot();
+    }
     if (!enabled) {
       clearUpdateTimer();
       selfState({ state: 'disabled', available: false });
@@ -252,9 +282,12 @@ export function createController({
     ++readVersion;
     cancelTimer();
     clearUpdateTimer();
+    ++updateSeq;
+    updateChecking = false;
     updateAbort?.abort();
     updateAbort = null;
+    if (selfUpdate && view.selfUpdate.state === 'checking') selfState({ state: 'unchecked' });
   }
 
-  return { snapshot, refresh, startManual: () => beginRun(true), startAutomatic, stopAutomatic, start, stop, checkSelfUpdate: () => checkSelfUpdate(true), setUpdateCheckEnabled };
+  return { snapshot, refresh, startManual: () => beginRun(true), startAutomatic, stopAutomatic, start, stop, checkSelfUpdate: () => checkSelfUpdate(true), setUpdateCheckEnabled, suspendUpdateCheck };
 }

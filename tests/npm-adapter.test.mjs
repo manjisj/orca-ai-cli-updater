@@ -95,7 +95,7 @@ test('백업은 업데이트 직전 패키지 폴더와 같은 식별 번호를 
   try {
     f.make('.codex-abcdef'); f.make('.codex-AbCd1234');
     const before = snapshotBackupParent(f.provider);
-    assert.ok(before.names.has('.codex-abcdef') && before.packageId && before.parentId);
+    assert.ok(before.packageId && before.parentId);
     f.retire('.codex-Zz9Yy8Xx');   // npm이 옮긴 옛 패키지 폴더: 대상
     f.make('.codex-Foreign8');     // 실행 중 다른 곳에서 생긴 npm 형태 폴더: 식별 번호가 달라 대상 아님
     f.make('notes');
@@ -355,4 +355,85 @@ test('일괄 처리에 넘어가는 잠금 컨텍스트가 상태 폴더 경로�
     assert.equal(seen, root);
     assert.ok(!fs.existsSync(path.join(root, 'updater.lock')), '정상 종료 뒤 잠금은 풀린다');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('npm이 이전부터 있던 이름 자리에 백업을 옮겨도 식별 번호가 증명이므로 잡는다', () => {
+  const f = backupFixture();
+  try {
+    f.make('.codex-Zz9Yy8Xx'); // 이전 실행이 남긴 폴더(소유 불명)
+    const before = snapshotBackupParent(f.provider);
+    // npm은 결정적인 백업 이름이 이미 있으면 지우고 그 자리에 옮긴다.
+    fs.rmSync(path.join(f.modules, '.codex-Zz9Yy8Xx'), { recursive: true, force: true });
+    f.retire('.codex-Zz9Yy8Xx');
+    assert.deepEqual(claimNpmBackups(f.provider, before, f.state), { claimed: 1, renamed: 1 });
+    assert.equal(f.marker().length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('장부에 기록하지 못하면 폴더를 건드리지 않고, 기록은 이름 변경보다 먼저 한다', () => {
+  const f = backupFixture();
+  try {
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
+    const notADirectory = path.join(f.root, 'state-is-a-file');
+    fs.writeFileSync(notADirectory, 'x');
+    let renames = 0;
+    assert.deepEqual(claimNpmBackups(f.provider, before, notADirectory, () => { renames++; }), { claimed: 0, renamed: 0 });
+    assert.equal(renames, 0, '장부를 쓸 수 없으면 이름도 바꾸지 않는다');
+    assert.ok(f.names().includes('.codex-Zz9Yy8Xx'));
+    // 기록은 이름 변경 전에 이미 끝나 있어야 한다: 이름 변경 시점에 장부에 원래 이름이 들어 있다.
+    let atRename;
+    claimNpmBackups(f.provider, before, f.state, (from) => { atRename = f.entries().map(e => e.path); throw new Error('EBUSY'); });
+    assert.deepEqual(atRename, [path.join(f.modules, '.codex-Zz9Yy8Xx')]);
+  } finally { f.cleanup(); }
+});
+
+test('이름 변경 뒤 장부 갱신이 끊겨도 식별 번호로 이름표 폴더를 다시 찾아 정리한다', () => {
+  const f = backupFixture();
+  try {
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
+    claimNpmBackups(f.provider, before, f.state);
+    const [entry] = f.entries();
+    // 끊긴 상황: 장부에는 npm 이름이 남았고 폴더는 이미 이름표로 바뀌었다.
+    fs.writeFileSync(f.journalFile, JSON.stringify({ schemaVersion: 2, entries: [{ path: path.join(f.modules, '.codex-Zz9Yy8Xx'), id: entry.id, parentId: entry.parentId }] }));
+    assert.equal(f.marker().length, 1);
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 1, kept: 0, orphans: 0 });
+    assert.equal(f.marker().length, 0);
+    assert.deepEqual(f.entries(), []);
+  } finally { f.cleanup(); }
+});
+
+test('장부가 어떤 식으로든 이상하면(null·한 줄만 불량·버전 불일치) 쓰지도 덮어쓰지도 않는다', () => {
+  const f = backupFixture();
+  try {
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
+    const good = { path: path.join(f.modules, '.codex-abcdef'), id: '1:1', parentId: '1:2' };
+    for (const text of ['null', 'true', '[]', JSON.stringify({ schemaVersion: 2, entries: [good, { path: 'relative', id: '1:1', parentId: '1:2' }] }),
+      JSON.stringify({ schemaVersion: 2, entries: [good, { path: good.path, id: 'x', parentId: '1:2' }] }), JSON.stringify({ schemaVersion: 1, entries: [good] }),
+      JSON.stringify({ schemaVersion: 2, entries: [good, null] }), JSON.stringify({ schemaVersion: 2, entries: [good], extra: 1 }).replace('"extra":1', '"entries2":1').replace('schemaVersion":2', 'schemaVersion":"2"')]) {
+      fs.writeFileSync(f.journalFile, text);
+      assert.deepEqual(claimNpmBackups(f.provider, before, f.state), { claimed: 0, renamed: 0 }, text.slice(0, 50));
+      assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0, orphans: 0 }, text.slice(0, 50));
+      assert.equal(fs.readFileSync(f.journalFile, 'utf8'), text, '장부 원문 보존: ' + text.slice(0, 50));
+    }
+    assert.ok(f.names().includes('.codex-Zz9Yy8Xx'), '아무것도 옮기거나 지우지 않았다');
+  } finally { f.cleanup(); }
+});
+
+test('정리는 장부 문자열이 아니라 검증된 상위 폴더와 기본 이름으로 경로를 만들어 쓴다', () => {
+  const f = backupFixture();
+  try {
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
+    claimNpmBackups(f.provider, before, f.state);
+    const [entry] = f.entries();
+    // 같은 폴더를 가리키되 상위 경로의 대소문자만 다르게 쓴 장부 문자열
+    const alt = entry.path.replace(path.basename(f.modules), path.basename(f.modules).toUpperCase());
+    fs.writeFileSync(f.journalFile, JSON.stringify({ schemaVersion: 2, entries: [{ ...entry, path: alt }] }));
+    const seen = [];
+    sweepNpmBackups(f.provider, f.state, target => { seen.push(target); fs.rmSync(target, { recursive: true, force: true }); });
+    assert.deepEqual(seen, [path.join(path.dirname(f.pkgDir), path.basename(entry.path))], '검증된 상위 폴더 기준 경로');
+  } finally { f.cleanup(); }
 });

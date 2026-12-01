@@ -330,3 +330,74 @@ test('중지하면 진행 중인 요청을 취소하고, 다시 시작하면 확
   assert.equal(f.controller.snapshot().selfUpdate.latest, '0.3.2');
   assert.ok([...f.timers.values()].some(t => t.delay === 24 * 60 * 60 * 1000), '24시간 예약 복구');
 });
+
+test('설정을 다시 읽는 동안에는 허용을 멈추고, 읽기가 실패하면 멈춘 채로 두며, 같은 값이 확인되면 되살린다', async () => {
+  const s = selfUpdateFixture([{ state: 'ok', latest: '0.3.0', available: true }, { state: 'ok', latest: '0.3.1', available: true }]);
+  const f = fixture({ selfUpdate: s.selfUpdate });
+  await f.controller.start();
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  assert.equal(s.checks.length, 1);
+  const shown = f.controller.snapshot().selfUpdate;
+  f.controller.suspendUpdateCheck();
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'unchecked');
+  // 다시 읽는 중(또는 읽기 실패): 수동·자동 요청 모두 막힌다. 예약 시각이 와도 요청하지 않고 다시 기다린다.
+  assert.equal((await f.controller.checkSelfUpdate()).selfUpdate.state, 'unchecked');
+  await f.fire();
+  assert.equal(s.checks.length, 1, '예약이 와도 중단 중에는 요청 없음');
+  assert.ok([...f.timers.values()].some(t => t.delay === 24 * 60 * 60 * 1000), '예약은 다시 걸린다');
+  f.controller.suspendUpdateCheck(); // 중복 호출은 무해
+  // 같은 값이 확인되면 이전 화면을 되살리고 새 요청은 없다.
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  assert.equal(s.checks.length, 1);
+  assert.deepEqual(f.controller.snapshot().selfUpdate, shown);
+  // 다른 값(꺼짐)이 확인되면 적용한다.
+  f.controller.suspendUpdateCheck();
+  f.controller.setUpdateCheckEnabled(false);
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'disabled');
+  assert.equal(f.timers.size, 0, '꺼짐이 확인되면 예약이 지워진다');
+  assert.equal(s.checks.length, 1, '꺼짐 확인 뒤에는 요청 없음');
+});
+
+test('중단된 동안 도착한 결과와 중단 전에 시작한 요청은 쓰지 않는다', async () => {
+  const slow = deferred();
+  const signals = [];
+  const f = fixture({ selfUpdate: { current: '0.2.6', check: async options => { signals.push(options.signal); return slow.promise; } } });
+  await f.controller.start();
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'checking');
+  f.controller.suspendUpdateCheck();
+  assert.equal(signals[0].aborted, true, '진행 중 요청은 취소');
+  slow.resolve({ state: 'ok', latest: '0.9.9', available: true });
+  await flush();
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'unchecked');
+  assert.notEqual(f.controller.snapshot().selfUpdate.latest, '0.9.9');
+});
+
+test('중지 직후 다시 시작해도 옛 요청이 새 요청의 상태를 건드리지 못하고 요청은 겹치지 않는다', async () => {
+  const first = deferred(), second = deferred();
+  const queue = [first.promise, second.promise];
+  let calls = 0;
+  const f = fixture({ selfUpdate: { current: '0.2.6', check: async () => { calls++; return queue.shift(); } } });
+  await f.controller.start();
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  assert.equal(calls, 1);
+  f.controller.stop();
+  await f.controller.start(); // 재시작: 두 번째 요청이 시작된다
+  await flush();
+  assert.equal(calls, 2);
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'checking');
+  first.resolve({ state: 'ok', latest: '0.8.0', available: true }); // 옛 요청의 늦은 완료
+  await flush();
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'checking', '옛 요청이 새 요청의 상태를 지우지 못한다');
+  await f.controller.checkSelfUpdate();
+  await f.controller.checkSelfUpdate();
+  assert.equal(calls, 2, '진행 중에는 세 번째 요청이 시작되지 않는다');
+  second.resolve({ state: 'ok', latest: '0.8.1', available: true });
+  await flush();
+  assert.equal(f.controller.snapshot().selfUpdate.latest, '0.8.1');
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'ok');
+});

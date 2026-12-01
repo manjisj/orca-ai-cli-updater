@@ -33,17 +33,23 @@ export function isNewer(latest, current) {
   return false;
 }
 
+// The caller's cancellation and the time limit, on runtimes with and without AbortSignal.any.
+function withTimeout(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeout;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([signal, timeout]);
+  const controller = new AbortController();
+  if (signal.aborted || timeout.aborted) controller.abort(signal.aborted ? signal.reason : timeout.reason);
+  signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
+  timeout.addEventListener('abort', () => controller.abort(timeout.reason), { once: true });
+  return controller.signal;
+}
+
 // Reads at most MAX_BYTES, so an oversized or endless body cannot exhaust memory.
 async function readLimited(response) {
+  // A bounded stream is required: a response without one is refused, never read whole.
   const reader = response.body?.getReader?.();
-  if (!reader) {
-    // No stream to bound: only accept a body whose declared length is known and within the limit.
-    const declared = Number(response.headers?.get?.('content-length'));
-    if (!Number.isFinite(declared) || declared <= 0 || declared > MAX_BYTES) throw new Error('unbounded body');
-    const text = await response.text();
-    if (text.length > MAX_BYTES) throw new Error('too large');
-    return text;
-  }
+  if (!reader) throw new Error('no stream');
   const chunks = [];
   let total = 0;
   for (;;) {
@@ -57,11 +63,11 @@ async function readLimited(response) {
 }
 
 export async function checkSelfUpdate({ current, fetchImpl = globalThis.fetch, timeoutMs = 8000, url = SELF_UPDATE.url, signal } = {}) {
-  if (typeof fetchImpl !== 'function' || !VERSION.test(current ?? '')) return { ...FAILED };
+  if (typeof fetchImpl !== 'function' || !VERSION.test(current ?? '') || signal?.aborted) return { ...FAILED }; // an already cancelled request is never sent
   try {
     const response = await fetchImpl(url, {
       redirect: 'error', credentials: 'omit', cache: 'no-store',
-      signal: signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+      signal: withTimeout(signal, timeoutMs),
       headers: { accept: 'application/json' }
     });
     if (!response?.ok) throw new Error('status');
