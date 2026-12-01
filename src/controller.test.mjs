@@ -511,3 +511,25 @@ test('중단된 동안 정지·재시작해도 같은 값이 확인되면 이전
   assert.deepEqual(f.controller.snapshot().selfUpdate, settled);
   assert.equal([...f.timers.values()].filter(t => t.delay === 24 * 60 * 60 * 1000).length, 1, '예약이 다시 걸린다');
 });
+
+test('취소 신호를 무시하는 옛 요청이 나중에 성공해도 화면을 덮지 못한다', async () => {
+  const late = [];
+  const f = fixture({ selfUpdate: { current: '0.2.6', check: () => new Promise(resolve => { late.push(resolve); }) } });
+  await f.controller.start();
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  late[0]({ state: 'ok', latest: '0.3.0', available: true });
+  await flush();
+  const settled = f.controller.snapshot().selfUpdate;
+  void f.controller.checkSelfUpdate();
+  await flush();
+  assert.equal(late.length, 2);
+  f.controller.suspendUpdateCheck(); // 신호를 무시하는 요청은 계속 달린다
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  assert.deepEqual(f.controller.snapshot().selfUpdate, settled);
+  late[1]({ state: 'ok', latest: '9.9.9', available: true }); // 늦은 진짜 성공
+  await flush();
+  assert.deepEqual(f.controller.snapshot().selfUpdate, settled, '무효화된 요청의 늦은 결과는 쓰지 않는다');
+  assert.equal(late.length, 2, '새 요청도 만들지 않는다');
+});

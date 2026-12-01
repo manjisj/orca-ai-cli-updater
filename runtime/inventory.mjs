@@ -293,25 +293,26 @@ export function sweepNpmBackups(provider, root, remove = fs.rmSync) {
     const parentOk = plainChain(parent);
     const parentId = parentOk ? directoryIdentity(parent) : null;
     const keep = [], known = new Set();
+    let unresolved = false; // some row could not be settled this time (unverified way, unreadable, incomplete search)
     for (const entry of journal.entries) {
       if (!samePath(path.dirname(entry.path), parent)) { keep.push(entry); continue; } // another provider's folder
       const name = path.basename(entry.path);
       if (!npm.test(name) && !owned.test(name)) continue; // a shape this plugin never writes: forget it
-      if (!parentId || parentId !== entry.parentId) { keep.push(entry); result.kept++; known.add(name.toLowerCase()); continue; } // way to it unverified: do not even look
+      if (!parentId || parentId !== entry.parentId) { keep.push(entry); result.kept++; unresolved = true; known.add(name.toLowerCase()); continue; } // way to it unverified: do not even look
       let target = path.join(parent, name);
       let found = readEntry(target);
-      if (found === 'error') { keep.push(entry); result.kept++; known.add(name.toLowerCase()); continue; } // unreadable for now: retry later
+      if (found === 'error') { keep.push(entry); result.kept++; unresolved = true; known.add(name.toLowerCase()); continue; } // unreadable for now: retry later
       if (found === 'missing' || found.id !== entry.id) {
         // Gone, or something else sits there now. Renamed after the journal was written (an
         // interrupted claim)? Find it again by identity. An incomplete search proves nothing: the
         // entry is kept and retried, never forgotten.
         const search = findOwnedByIdentity(parent, owned, entry.id);
-        if (search.state === 'incomplete') { keep.push(entry); result.kept++; known.add(name.toLowerCase()); continue; }
+        if (search.state === 'incomplete') { keep.push(entry); result.kept++; unresolved = true; known.add(name.toLowerCase()); continue; }
         if (search.state === 'none') continue; // gone, or replaced by something that is not ours
         target = path.join(parent, search.name);
         found = readEntry(target);
         known.add(search.name.toLowerCase());
-        if (found === 'error') { keep.push(entry); result.kept++; continue; }
+        if (found === 'error') { keep.push(entry); result.kept++; unresolved = true; continue; }
         if (found === 'missing' || found.id !== entry.id) continue;
       } else known.add(name.toLowerCase());
       if (samePath(target, provider.packageDir)) { keep.push(entry); result.kept++; continue; }
@@ -320,8 +321,9 @@ export function sweepNpmBackups(provider, root, remove = fs.rmSync) {
       else { keep.push({ ...entry, path: target }); result.kept++; }
     }
     if (journal.entries.length) writeJournal(root, keep);
-    // Marker-shaped folders without journal evidence are never deleted, only counted.
-    try { for (const name of childDirs(parent)) if (owned.test(name) && !known.has(name.toLowerCase())) result.orphans++; } catch { /* Parent unreadable. */ }
+    // Marker-shaped folders without journal evidence are never deleted, only counted, and only
+    // when every row was settled: while evidence is unresolved a folder may still belong to a row.
+    if (!unresolved) try { for (const name of childDirs(parent)) if (owned.test(name) && !known.has(name.toLowerCase())) result.orphans++; } catch { /* Parent unreadable. */ }
   } catch { /* Cleanup never changes the update result. */ }
   return result;
 }

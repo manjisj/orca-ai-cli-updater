@@ -463,6 +463,7 @@ test('식별 번호 검색이 불완전하면 장부 줄을 버리지 않고 남
       try { result = sweepNpmBackups(f.provider, f.state); } finally { restore(); }
       assert.equal(result.removed, 0, mode);
       assert.equal(result.kept, 1, mode + ': 불완전한 검색은 남긴 것으로 센다');
+      assert.equal(result.orphans, 0, mode + ': 처리하지 못한 줄의 폴더를 장부에 없는 폴더로 세지 않는다');
       assert.equal(f.entries().length, 1, mode + ': 장부 줄 유지');
       assert.equal(f.marker().length, 1, mode + ': 이름표 폴더 보존');
     }
