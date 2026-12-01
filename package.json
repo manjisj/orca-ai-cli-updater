@@ -1,0 +1,9 @@
+{
+  "name": "orca-ai-cli-updater",
+  "private": true,
+  "version": "0.2.3",
+  "license": "MIT",
+  "type": "module",
+  "scripts": { "test": "node --test tests/*.test.mjs" },
+  "engines": { "node": ">=24" }
+}

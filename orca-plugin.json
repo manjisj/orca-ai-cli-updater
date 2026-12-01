@@ -1,0 +1,39 @@
+{
+  "manifestVersion": 2,
+  "id": "ai-cli-updater",
+  "name": "AI CLI 업데이트",
+  "version": "0.2.3",
+  "description": "모델 세션 없이 Codex·Claude를 하루 한 번 업데이트하고 날짜별 결과를 보여줍니다.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "ai-cli-updater",
+        "title": "AI CLI 업데이트",
+        "icon": "package",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      { "id": "updater.summary", "title": "AI CLI 업데이트: 결과 확인" },
+      { "id": "updater.run", "title": "AI CLI 업데이트: 지금 실행" }
+    ],
+    "settings": [
+      { "key": "automaticEnabled", "title": "하루 한 번 자동 업데이트", "description": "Orca가 켜져 있는 동안 두 CLI를 하루 한 번 처리합니다. 실패한 날도 자동 반복하지 않습니다.", "type": "boolean", "default": false }
+    ],
+    "statusBarItems": [
+      { "id": "updater-status", "text": "CLI 업데이트", "icon": "package", "tooltip": "오른쪽 AI CLI 업데이트 패널에서 결과를 확인하세요.", "command": "updater.summary" }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

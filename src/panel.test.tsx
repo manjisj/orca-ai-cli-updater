@@ -1,0 +1,124 @@
+import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import * as panel from './panel'
+import type { Snapshot } from './protocol'
+
+let view: TestPanel | undefined
+afterEach(() => { view?.unmount(); view = undefined })
+const empty = (): Snapshot => ({ busy: false, automaticEnabled: true, message: '오늘 검사를 기다립니다.', days: [], nextCheckAt: null })
+const done = (): Snapshot => ({ ...empty(), message: '검사가 완료됐습니다.', days: [{ key: 'Korea Standard Time|2026-11-07', localDay: '2026-11-07', timezone: 'Korea Standard Time', status: 'success', mode: 'manual', started: '2026-11-07T00:00:00Z', finished: '2026-11-07T00:00:10Z', providers: [
+  { id: 'codex', label: 'Codex', before: '0.166.0', after: '0.167.0', status: 'updated', reason: '버전 상승 확인' },
+  { id: 'claude', label: 'Claude Code', before: '2.1.319', after: '2.1.319', status: 'unchanged', reason: '현재 채널 최신 확인' }
+] }] })
+
+test('수동 버튼은 명시적인 실행 요청 한 번만 전달하고 워커 완료 결과를 표시한다', async () => {
+  let runs = 0, refreshes = 0
+  const busy = { ...empty(), busy: true, message: '검사 중입니다.' }
+  const host = mockHost({ requests: {
+    'updater.snapshot': () => empty(),
+    'updater.run': () => { runs++; return { accepted: true, snapshot: busy } },
+    'updater.refresh': () => { refreshes++; return done() }
+  } })
+  view = await mount(panel, { host })
+  assert.equal(view.find({ type: 'EmptyState' })?.props.title, '아직 실행 기록이 없습니다')
+  await view.press({ text: '지금 실행' })
+  assert.equal(runs, 1)
+  assert.equal(view.find({ type: 'Button', text: '지금 실행' })?.props.disabled, true)
+  await view.post('updater.changed', done())
+  assert.ok(view.find({ text: '0.166.0 → 0.167.0' }))
+  assert.ok(view.find({ text: 'Claude Code' }))
+  assert.equal(view.findAll({ type: 'Card' }).length, 1)
+  await view.press({ text: '새로고침' })
+  assert.equal(refreshes, 1)
+  assert.equal(runs, 1)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('실행 중에는 버튼을 잠그고 두 CLI 외의 과거 대상은 표시하지 않는다', async () => {
+  const value = done()
+  value.busy = true
+  value.days[0].providers.push({ id: 'gemini', label: 'Gemini', before: null, after: null, status: 'skipped', reason: '미설치' })
+  const host = mockHost({ requests: { 'updater.snapshot': () => value, 'updater.run': () => { throw new Error('실행되면 안 됨') }, 'updater.refresh': () => value } })
+  view = await mount(panel, { host })
+  assert.equal(view.find({ type: 'Button', text: '지금 실행' })?.props.disabled, true)
+  assert.equal(view.find({ text: 'Gemini' }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('연결 실패를 보여주고 새로고침으로 복구하며 자동 재실행하지 않는다', async () => {
+  let runs = 0
+  const host = mockHost({ requests: {
+    'updater.snapshot': () => { throw new Error('PRIVATE-DETAIL') },
+    'updater.refresh': () => done(),
+    'updater.run': () => { runs++; return { accepted: false, snapshot: empty() } }
+  } })
+  view = await mount(panel, { host })
+  assert.ok(view.find({ text: /결과를 불러오지 못했습니다/ }))
+  assert.equal(JSON.stringify(view.tree()).includes('PRIVATE-DETAIL'), false)
+  await view.press({ text: '새로고침' })
+  assert.ok(view.find({ text: '0.166.0 → 0.167.0' }))
+  assert.equal(runs, 0)
+  assert.equal(view.find({ text: /결과를 불러오지 못했습니다/ }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('실행 요청의 늦은 응답이 워커의 최신 완료 알림을 덮어쓰지 않는다', async () => {
+  let release: (answer: { accepted: boolean; snapshot: Snapshot }) => void = () => {}
+  let started: () => void = () => {}
+  const requested = new Promise<void>(resolve => { started = resolve })
+  const host = mockHost({ requests: {
+    'updater.snapshot': () => empty(),
+    'updater.refresh': () => done(),
+    'updater.run': () => new Promise(resolve => { release = resolve; started() })
+  } })
+  view = await mount(panel, { host })
+  const pressing = view.press({ text: '지금 실행' })
+  await requested
+  const posting = view.post('updater.changed', done())
+  release({ accepted: true, snapshot: { ...empty(), busy: true } })
+  await Promise.all([pressing, posting])
+  assert.ok(view.find({ text: '0.166.0 → 0.167.0' }))
+  assert.equal(view.find({ type: 'Button', text: '지금 실행' })?.props.disabled, false)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('요청 중 패널을 닫고 다시 열면 버튼이 복구되고 이전 응답이 새 기록을 덮지 않는다', async () => {
+  for (const action of ['새로고침', '지금 실행']) {
+    let started: () => void = () => {}
+    const requested = new Promise<void>(resolve => { started = resolve })
+    let release: () => void = () => {}
+    const stale = { ...empty(), busy: true, message: '이전 패널의 늦은 응답' }
+    const oldHost = mockHost({ requests: {
+      'updater.snapshot': () => empty(),
+      'updater.refresh': () => new Promise<Snapshot>(resolve => { release = () => resolve(stale); started() }),
+      'updater.run': () => new Promise<{ accepted: boolean; snapshot: Snapshot }>(resolve => { release = () => resolve({ accepted: true, snapshot: stale }); started() })
+    } })
+    const oldView = await mount(panel, { host: oldHost })
+    const pressing = oldView.press({ text: action })
+    await requested
+    oldView.unmount()
+
+    const currentHost = mockHost({ requests: {
+      'updater.snapshot': () => done(),
+      'updater.refresh': () => done(),
+      'updater.run': () => ({ accepted: true, snapshot: done() })
+    } })
+    view = await mount(panel, { host: currentHost })
+    assert.equal(view.find({ type: 'Button', text: '지금 실행' })?.props.disabled, false)
+    assert.equal(view.find({ type: 'Button', text: '새로고침' })?.props.disabled, false)
+    release()
+    await pressing
+    await view.settled()
+    assert.ok(view.find({ text: '0.166.0 → 0.167.0' }))
+    assert.equal(view.find({ text: '이전 패널의 늦은 응답' }), null)
+    assert.equal(view.find({ type: 'Button', text: '지금 실행' })?.props.disabled, false)
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.refusals, [])
+    view.unmount()
+    view = undefined
+  }
+})

@@ -1,0 +1,126 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createWorker, deactivate } from './worker.mjs';
+
+const day = { key: 'Korea Standard Time|2026-11-07', localDay: '2026-11-07', timezone: 'Korea Standard Time', status: 'success', finished: '2026-11-07T00:00:01Z', providers: [] };
+const settle = () => new Promise(resolve => setImmediate(resolve));
+function fixture() {
+  const handlers = new Map(), commands = new Map(), posts = [], calls = [], logs = [];
+  let automaticEnabled = false, listener, runs = 0, resolveRun;
+  const done = new Promise(resolve => { resolveRun = resolve; });
+  const adapter = {
+    preview: async () => ({ due: false, key: day.key, reason: '오늘 성공한 검사로 일일 실행 충족' }),
+    history: async () => [structuredClone(day)],
+    run: async ({ manual }) => { assert.equal(manual, true); runs++; return done; }
+  };
+  const orca = {
+    panels: { handle: (name, fn) => handlers.set(name, fn), post: (name, value) => posts.push({ name, value }) },
+    commands: { register: (name, fn) => commands.set(name, fn) },
+    settings: {
+      get: async key => { assert.equal(key, 'automaticEnabled'); return automaticEnabled; },
+      set: async (key, value) => { assert.equal(key, 'automaticEnabled'); automaticEnabled = value; listener?.(); },
+      onDidChange: fn => { listener = fn; return { dispose() { listener = undefined; } }; }
+    },
+    host: { call: async (method, params) => { assert.equal(method, 'statusBar.update'); calls.push(params); return { ok: true }; } },
+    log: value => logs.push(value)
+  };
+  return { orca, adapter, handlers, commands, posts, calls, logs, resolveRun, get runs() { return runs; } };
+}
+
+test('실제 워커 연결은 시작·결과 조회·새로고침에서 업데이트를 호출하지 않는다', async () => {
+  const f = fixture();
+  try {
+    await createWorker(() => f.adapter)(f.orca);
+    assert.equal(f.runs, 0);
+    assert.equal((await f.handlers.get('updater.snapshot')()).automaticEnabled, false);
+    assert.equal((await f.handlers.get('updater.refresh')()).days.length, 1);
+    assert.ok(f.commands.has('updater.run'));
+    assert.ok(f.posts.some(post => post.name === 'updater.changed'));
+    assert.ok(f.calls.length > 0);
+    assert.equal(f.runs, 0);
+  } finally { deactivate(); }
+});
+
+test('수동 버튼 연결은 한 배치만 접수하고 요청 인수로 명령·경로를 바꿀 수 없다', async () => {
+  const f = fixture();
+  try {
+    await createWorker(() => f.adapter)(f.orca);
+    const first = f.handlers.get('updater.run')({ executable: 'UNTRUSTED', root: 'UNTRUSTED' });
+    assert.equal(first.accepted, true);
+    assert.equal(f.handlers.get('updater.run')().accepted, false);
+    await settle();
+    assert.equal(f.runs, 1);
+    f.resolveRun({ ran: true, code: 0 });
+    await settle();
+    assert.equal(f.handlers.get('updater.snapshot')().busy, false);
+    assert.equal(f.runs, 1);
+  } finally { deactivate(); }
+});
+
+test('자동 전환은 자체 설정만 바꾸며 완료한 오늘 배치를 다시 실행하지 않는다', async () => {
+  const f = fixture();
+  try {
+    await createWorker(() => f.adapter)(f.orca);
+    await assert.rejects(f.handlers.get('updater.configure')({ automaticEnabled: true, root: 'UNTRUSTED' }));
+    await f.handlers.get('updater.configure')({ automaticEnabled: true });
+    await settle();
+    assert.equal(f.handlers.get('updater.snapshot')().automaticEnabled, true);
+    assert.ok(f.handlers.get('updater.snapshot')().nextCheckAt);
+    assert.equal(f.runs, 0);
+    await f.handlers.get('updater.configure')({ automaticEnabled: false });
+    assert.equal(f.handlers.get('updater.snapshot')().automaticEnabled, false);
+    assert.equal(f.handlers.get('updater.snapshot')().nextCheckAt, null);
+  } finally { deactivate(); }
+});
+
+test('오래 걸린 이전 켜짐 응답이 최신 꺼짐 설정을 되돌릴 수 없다', async () => {
+  const f = fixture();
+  try {
+    await createWorker(() => f.adapter)(f.orca);
+    const reads = [];
+    f.orca.settings.get = () => new Promise(resolve => reads.push(resolve));
+    const enabling = f.handlers.get('updater.configure')({ automaticEnabled: true });
+    await settle();
+    const disabling = f.handlers.get('updater.configure')({ automaticEnabled: false });
+    await settle();
+    assert.equal(reads.length, 4);
+    reads[3](false); reads[2](false);
+    await disabling;
+    reads[1](true); reads[0](true);
+    await enabling; await settle();
+    assert.equal(f.handlers.get('updater.snapshot')().automaticEnabled, false);
+    assert.equal(f.handlers.get('updater.snapshot')().nextCheckAt, null);
+    assert.equal(f.runs, 0);
+  } finally { deactivate(); }
+});
+
+test('워커를 종료한 뒤 도착한 켜짐 응답은 자동 실행을 재개하지 않는다', async () => {
+  const f = fixture();
+  try {
+    await createWorker(() => f.adapter)(f.orca);
+    const reads = [];
+    f.orca.settings.get = () => new Promise(resolve => reads.push(resolve));
+    const enabling = f.handlers.get('updater.configure')({ automaticEnabled: true });
+    await settle();
+    deactivate();
+    for (const resolve of reads) resolve(true);
+    await enabling; await settle();
+    assert.equal(f.handlers.get('updater.snapshot')().automaticEnabled, false);
+    assert.equal(f.handlers.get('updater.snapshot')().nextCheckAt, null);
+    assert.equal(f.runs, 0);
+  } finally { deactivate(); }
+});
+
+test('기본 폴더를 기다리는 동안 워커가 종료되면 늦은 초기화가 실행기를 되살리지 않는다', async () => {
+  const f = fixture();
+  let resolveAdapter;
+  const activation = createWorker(() => new Promise(resolve => { resolveAdapter = resolve; }))(f.orca);
+  deactivate();
+  resolveAdapter(f.adapter);
+  await activation;
+  await settle();
+  assert.equal(f.handlers.size,0);
+  assert.equal(f.commands.size,0);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.runs,0);
+});

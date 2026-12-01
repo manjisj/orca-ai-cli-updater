@@ -1,0 +1,4 @@
+node_modules/
+.orca/
+# Created when plugin tests run from the repository root (src/windows-environment.test.mjs)
+/Tools/

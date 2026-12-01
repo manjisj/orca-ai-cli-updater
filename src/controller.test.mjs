@@ -1,0 +1,188 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createController } from './controller.mjs';
+
+const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+
+function fixture(options = {}) {
+  let at = new Date(2026, 10, 7, 9).getTime(), timerId = 0;
+  let decision = { due: false, key: 'Korea Standard Time|2026-11-07', reason: '로컬 08시 대기' };
+  let days = [];
+  const timers = new Map(), changes = [], calls = [];
+  const controller = createController({
+    preview: async () => { calls.push('preview'); return structuredClone(decision); },
+    history: async () => { calls.push('history'); return structuredClone(days); },
+    run: async ({ manual }) => { calls.push({ manual }); return { ran: true, code: 0 }; },
+    onChange: value => changes.push(value), now: () => at,
+    setTimer: (callback, delay) => { const id = ++timerId; timers.set(id, { callback, delay }); return id; },
+    clearTimer: id => timers.delete(id), ...options
+  });
+  return {
+    controller, calls, changes, timers,
+    setDecision(value) { decision = value; }, setDays(value) { days = value; },
+    async fire() { const [id, scheduled] = timers.entries().next().value; timers.delete(id); at += scheduled.delay; scheduled.callback(); await flush(); },
+    advance(ms) { at += ms; }, get now() { return at; }
+  };
+}
+
+test('기본 상태는 자동 실행 꺼짐이며 시작·새로고침은 조회만 한다', async () => {
+  const f = fixture();
+  await f.controller.start(); await f.controller.refresh();
+  assert.equal(f.controller.snapshot().automaticEnabled, false);
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual(f.calls, ['preview', 'history', 'preview', 'history']);
+  assert.equal(f.changes.length, 1);
+  const value = f.controller.snapshot(); value.days.push('외부 변경');
+  assert.deepEqual(f.controller.snapshot().days, []);
+});
+
+test('수동 요청은 즉시 접수하고 실제 완료 전까지 중복 실행을 거절한다', async () => {
+  const pending = deferred(), executions = [];
+  const f = fixture({ run: input => { executions.push(input); return pending.promise; } });
+  await f.controller.start();
+  const accepted = f.controller.startManual();
+  assert.equal(accepted.accepted, true); assert.equal(accepted.snapshot.busy, true);
+  assert.equal(f.controller.startManual().accepted, false);
+  await flush(); assert.deepEqual(executions, [{ manual: true }]);
+  assert.equal(f.controller.snapshot().busy, true);
+  pending.resolve({ ran: true, code: 0 }); await flush();
+  assert.equal(f.controller.snapshot().busy, false);
+  assert.equal(f.controller.snapshot().message, '업데이트 검사를 완료했습니다.');
+});
+
+test('대기 검사는 업데이트를 실행하지 않고 동일 상태 알림을 반복하지 않는다', async () => {
+  const f = fixture(); await f.controller.start(); f.controller.startAutomatic(); await flush();
+  assert.equal(f.timers.size, 1); assert.equal([...f.timers.values()][0].delay, 60_000);
+  const changes = f.changes.length;
+  await f.fire(); await f.fire();
+  assert.equal(f.calls.some(value => typeof value === 'object'), false);
+  assert.equal(f.changes.length, changes);
+});
+
+test('완료된 오늘 결과가 있으면 다음 날 로컬 08시까지 기록을 다시 조회하지 않는다', async () => {
+  const f = fixture();
+  f.setDecision({ due: false, key: 'Korea Standard Time|2026-11-07', reason: '오늘 실행한 검사로 일일 실행 충족' });
+  f.setDays([{ key: 'Korea Standard Time|2026-11-07', finished: '2026-11-07T00:00:00Z' }]);
+  await f.controller.start(); f.controller.startAutomatic(); await flush();
+  const expected = new Date(2026, 10, 8, 8).getTime();
+  assert.equal(f.controller.snapshot().nextCheckAt, expected);
+  assert.equal([...f.timers.values()][0].delay, expected - f.now);
+  assert.equal(f.calls.some(value => typeof value === 'object'), false);
+});
+
+test('어제 완료 기록만으로 오늘 검사를 다음 날까지 미루지 않는다', async () => {
+  const f = fixture();
+  f.setDays([{ key: 'Korea Standard Time|2026-11-06', finished: '2026-11-06T00:00:00Z' }]);
+  f.controller.startAutomatic(); await flush();
+  assert.equal([...f.timers.values()][0].delay, 60_000);
+});
+
+test('전날 완료 판단 뒤 이력 조회 중 자정을 지나면 새날을 건너뛰지 않고 곧 재검사한다', async () => {
+  const pending = deferred(); let firstHistory = true;
+  const f = fixture({ history: () => firstHistory ? pending.promise : Promise.resolve([]) });
+  const beforeMidnight = new Date(2026, 10, 7, 23, 59, 59).getTime();
+  f.advance(beforeMidnight - f.now);
+  f.setDecision({ due: false, key: 'Korea Standard Time|2026-11-07', localDay: '2026-11-07', reason: '오늘 성공한 검사로 일일 실행 충족' });
+  f.controller.startAutomatic(); await flush();
+  assert.equal(f.timers.size, 0);
+  f.advance(2000);
+  pending.resolve([{ key: 'Korea Standard Time|2026-11-07', finished: '2026-11-07T14:00:00Z' }]);
+  await flush();
+  assert.equal([...f.timers.values()][0].delay, 60_000);
+  assert.equal(f.controller.snapshot().nextCheckAt, new Date(2026, 10, 8, 0, 1, 1).getTime());
+  firstHistory = false;
+  f.setDecision({ due: true, key: 'Korea Standard Time|2026-11-08', localDay: '2026-11-08', reason: '계속 실행 중인 Orca: 로컬 08시 이후' });
+  f.advance(new Date(2026, 10, 8, 8).getTime() - f.now);
+  await f.fire();
+  assert.deepEqual(f.calls.filter(value => typeof value === 'object'), [{ manual: false }]);
+});
+
+test('현재 로컬 날짜와 다른 완료 키는 문구만 오늘이라고 해도 다음 날까지 재우지 않는다', async () => {
+  const f = fixture();
+  f.advance(new Date(2026, 10, 8, 0, 0, 1).getTime() - f.now);
+  f.setDecision({ due: false, key: 'Korea Standard Time|2026-11-07', reason: '오늘 실행한 검사로 일일 실행 충족' });
+  f.setDays([{ key: 'Korea Standard Time|2026-11-07', finished: '2026-11-07T14:00:00Z' }]);
+  f.controller.startAutomatic(); await flush();
+  assert.equal([...f.timers.values()][0].delay, 60_000);
+});
+
+test('일일 실행 조건이 맞으면 한 배치를 시작하고 완료 뒤 오늘 결과로 대기한다', async () => {
+  const pending = deferred();
+  const f = fixture({ run: input => { f.calls.push(input); return pending.promise; } });
+  f.setDecision({ due: true, key: 'Korea Standard Time|2026-11-07', reason: '오늘 첫 Orca 실행' });
+  f.controller.startAutomatic(); await flush();
+  assert.equal(f.controller.snapshot().busy, true); assert.equal(f.timers.size, 0);
+  assert.deepEqual(f.calls.filter(value => typeof value === 'object'), [{ manual: false }]);
+  f.setDecision({ due: false, key: 'Korea Standard Time|2026-11-07', reason: '오늘 실행한 검사로 일일 실행 충족' });
+  f.setDays([{ key: 'Korea Standard Time|2026-11-07', finished: '2026-11-07T00:00:00Z' }]);
+  pending.resolve({ ran: true, code: 2 }); await flush();
+  assert.equal(f.controller.snapshot().message, '업데이트 검사에 미완료 항목이 있습니다.');
+  assert.equal(f.controller.snapshot().nextCheckAt, new Date(2026, 10, 8, 8).getTime());
+});
+
+test('자동 실행을 끄면 타이머가 사라지고 수동 검사·조회는 계속 쓸 수 있다', async () => {
+  const f = fixture(); f.controller.startAutomatic(); await flush();
+  f.controller.stopAutomatic(); assert.equal(f.timers.size, 0);
+  assert.equal(f.controller.snapshot().automaticEnabled, false);
+  await f.controller.refresh(); assert.equal(f.timers.size, 0);
+  assert.equal(f.controller.startManual().accepted, true); await flush();
+  assert.deepEqual(f.calls.filter(value => typeof value === 'object'), [{ manual: true }]);
+});
+
+test('정지 후 타이머·준비 중 검사는 실행을 시작하지 않으며 진행 배치는 취소하지 않는다', async () => {
+  const ready = deferred(), running = deferred(); let executions = 0;
+  const f = fixture({ preview: () => ready.promise, run: () => { executions++; return running.promise; } });
+  f.controller.startAutomatic(); f.controller.stop();
+  ready.resolve({ due: true, key: 'Korea Standard Time|2026-11-07', reason: '실행 대상' }); await flush();
+  assert.equal(executions, 0); assert.equal(f.timers.size, 0);
+  assert.equal(f.controller.startManual().accepted, false);
+  await f.controller.start();
+  f.controller.startManual(); await flush(); assert.equal(executions, 1);
+  f.controller.stop(); assert.equal(f.controller.snapshot().busy, true);
+  running.resolve({ ran: true, code: 0 }); await flush();
+  assert.equal(f.controller.snapshot().busy, false); assert.equal(f.timers.size, 0);
+});
+
+test('오류 원문은 노출하지 않고 반복 오류 알림을 합친다', async () => {
+  const f = fixture({ preview: async () => { throw new Error('SECRET-NEVER-LOG'); } });
+  await f.controller.start();
+  assert.equal(JSON.stringify(f.controller.snapshot()).includes('SECRET-NEVER-LOG'), false);
+  f.controller.startAutomatic(); await flush();
+  const changes = f.changes.length;
+  assert.equal([...f.timers.values()][0].delay, 300_000);
+  await f.fire(); await f.fire();
+  assert.equal(f.changes.length, changes);
+});
+
+test('수동 요청을 접수했어도 실제 시작 전에 정지하면 실행하지 않는다', async () => {
+  let executions = 0;
+  const f = fixture({ run: async () => { executions++; return { ran: true, code: 0 }; } });
+  assert.equal(f.controller.startManual().accepted, true);
+  f.controller.stop(); await flush();
+  assert.equal(executions, 0); assert.equal(f.controller.snapshot().busy, false);
+});
+
+test('진행 배치를 유지한 채 제어기를 다시 시작해도 실제 완료 후 사용 중 상태가 풀린다', async () => {
+  const pending = deferred(); let executions = 0;
+  const f = fixture({ run: () => { executions++; return pending.promise; } });
+  f.controller.startManual(); await flush();
+  f.controller.stop(); await f.controller.start();
+  assert.equal(f.controller.startManual().accepted, false);
+  pending.resolve({ ran: true, code: 0 }); await flush();
+  assert.equal(executions, 1); assert.equal(f.controller.snapshot().busy, false);
+  assert.equal(f.controller.snapshot().message, '업데이트 검사를 완료했습니다.');
+});
+
+test('자동 배치가 접수된 직후 자동 실행을 끄면 실제 시작을 막는다', async () => {
+  let controller, executions = 0;
+  const f = fixture({
+    run: async () => { executions++; return { ran: true, code: 0 }; },
+    onChange: view => { if (view.busy && view.automaticEnabled) controller.stopAutomatic(); }
+  });
+  controller = f.controller;
+  f.setDecision({ due: true, key: 'Korea Standard Time|2026-11-07', reason: '오늘 첫 Orca 실행' });
+  controller.startAutomatic(); await flush();
+  assert.equal(executions, 0); assert.equal(controller.snapshot().busy, false);
+  assert.equal(controller.snapshot().automaticEnabled, false);
+});

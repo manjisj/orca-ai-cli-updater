@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "description": "상위 source 정본과 같은 바이트의 검증된 실행기",
+  "files": [
+    {
+      "path": "runtime/core.mjs",
+      "bytes": 29977,
+      "sha256": "78ba759b87a10e74b788802d75a148b2504cc083c325828380ac4a62357ab64f"
+    },
+    {
+      "path": "runtime/inventory.mjs",
+      "bytes": 10652,
+      "sha256": "8a8e94997899b84e151d71b63eb9cb32cb51e2b99fa8229fa849b944b07397b0"
+    },
+    {
+      "path": "runtime/platform.ps1",
+      "bytes": 2488,
+      "sha256": "ddb7153e7a5b89419db48b0990a60131ed9046372d90153814d3eea8def2f135"
+    },
+    {
+      "path": "runtime/daily-run.mjs",
+      "bytes": 5553,
+      "sha256": "14132ffff8171709dc3f448ad53ec20bfbe6f31251e9dafdf11de34f79d57f05"
+    },
+    {
+      "path": "runtime/background-run.mjs",
+      "bytes": 2841,
+      "sha256": "a1dfe3ec0d4db47da4a31e50642516b08c92c8fc472cc6bd398a4cb7fda4e7c9"
+    },
+    {
+      "path": "runtime/native-batch.mjs",
+      "bytes": 800,
+      "sha256": "a88b0fd38ba24d9a2a32104038ba0233cec4e5209b27d075b885cd0156713f6c"
+    }
+  ]
+}
