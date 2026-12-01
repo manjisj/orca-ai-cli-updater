@@ -177,7 +177,7 @@ test('같은 이름 자리에 다른 폴더가 새로 생기면 식별 번호가
     fs.rmSync(entry.path, { recursive: true, force: true });
     fs.mkdirSync(path.join(entry.path, 'bin'), { recursive: true });
     fs.writeFileSync(path.join(entry.path, 'bin', 'precious.txt'), 'mine');
-    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0, orphans: 0 });
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0, orphans: 1 }, '근거 없는 이름표 모양 폴더는 세기만 한다');
     assert.ok(fs.existsSync(path.join(entry.path, 'bin', 'precious.txt')), '바뀐 폴더의 데이터 보존');
     assert.deepEqual(f.entries(), []);
   } finally { f.cleanup(); }
@@ -435,5 +435,100 @@ test('정리는 장부 문자열이 아니라 검증된 상위 폴더와 기본 
     const seen = [];
     sweepNpmBackups(f.provider, f.state, target => { seen.push(target); fs.rmSync(target, { recursive: true, force: true }); });
     assert.deepEqual(seen, [path.join(path.dirname(f.pkgDir), path.basename(entry.path))], '검증된 상위 폴더 기준 경로');
+  } finally { f.cleanup(); }
+});
+
+// 파일 시스템 오류를 한 번 주입한다(실제 fs 함수를 잠시 바꿨다가 복원).
+function injectFsFailure(method, shouldFail) {
+  const original = fs[method];
+  fs[method] = (...args) => { if (shouldFail(args)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); return original(...args); };
+  return () => { fs[method] = original; };
+}
+
+test('식별 번호 검색이 불완전하면 장부 줄을 버리지 않고 남겨 다음 정리에서 이어 지운다', () => {
+  const f = backupFixture();
+  try {
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
+    claimNpmBackups(f.provider, before, f.state);
+    const [entry] = f.entries();
+    // 끊긴 상황: 장부에는 npm 이름이 남았고(원래 자리는 비어 있음) 폴더는 이름표로 바뀌어 있다.
+    const stale = { ...entry, path: path.join(f.modules, '.codex-Zz9Yy8Xx') };
+    for (const mode of ['listing', 'candidate']) {
+      fs.writeFileSync(f.journalFile, JSON.stringify({ schemaVersion: 2, entries: [stale] }));
+      const restore = mode === 'listing'
+        ? injectFsFailure('readdirSync', args => String(args[0]) === f.modules)
+        : injectFsFailure('lstatSync', args => String(args[0]).includes('.acu-back-codex-'));
+      let result;
+      try { result = sweepNpmBackups(f.provider, f.state); } finally { restore(); }
+      assert.equal(result.removed, 0, mode);
+      assert.equal(result.kept, 1, mode + ': 불완전한 검색은 남긴 것으로 센다');
+      assert.equal(f.entries().length, 1, mode + ': 장부 줄 유지');
+      assert.equal(f.marker().length, 1, mode + ': 이름표 폴더 보존');
+    }
+    // 오류가 사라지면 같은 장부 줄로 정리가 끝난다.
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 1, kept: 0, orphans: 0 });
+    assert.equal(f.marker().length, 0);
+    assert.deepEqual(f.entries(), []);
+  } finally { f.cleanup(); }
+});
+
+test('원래 이름 자리에 다른 폴더가 있어도 식별 번호가 맞는 이름표 폴더를 찾아 지우고 그 폴더는 건드리지 않는다', () => {
+  const f = backupFixture();
+  try {
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
+    claimNpmBackups(f.provider, before, f.state);
+    const [entry] = f.entries();
+    const reused = f.make('.codex-Zz9Yy8Xx'); // 원래 npm 이름 자리에 다른 폴더가 새로 생김
+    fs.writeFileSync(f.journalFile, JSON.stringify({ schemaVersion: 2, entries: [{ ...entry, path: reused }] }));
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 1, kept: 0, orphans: 0 });
+    assert.equal(f.marker().length, 0, '이름표 폴더는 식별 번호로 찾아 지움');
+    assert.ok(fs.existsSync(path.join(reused, 'bin', 'x.txt')), '그 자리의 다른 폴더는 그대로');
+    // 같은 상황에서 목록 조회가 실패하면 줄을 남긴다.
+    const before2 = snapshotBackupParent(f.provider);
+    f.retire('.codex-Aa1Bb2Cc');
+    claimNpmBackups(f.provider, before2, f.state);
+    const [second] = f.entries();
+    fs.writeFileSync(f.journalFile, JSON.stringify({ schemaVersion: 2, entries: [{ ...second, path: reused }] }));
+    const restore = injectFsFailure('readdirSync', args => String(args[0]) === f.modules);
+    try { assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 1, orphans: 0 }); } finally { restore(); }
+    assert.equal(f.entries().length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('장부의 식별 번호가 문자열이 아니면(배열 등) 문서 전체를 거부하고 아무것도 지우지 않는다', () => {
+  const f = backupFixture();
+  try {
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
+    claimNpmBackups(f.provider, before, f.state);
+    const [entry] = f.entries();
+    for (const bad of [{ path: entry.path, id: ['1:1'], parentId: entry.parentId }, { path: entry.path, id: entry.id, parentId: [entry.parentId] }, { path: entry.path, id: 11, parentId: 12 }, { path: entry.path, id: { toString: () => '1:1' }, parentId: '1:2' }]) {
+      const text = JSON.stringify({ schemaVersion: 2, entries: [entry, bad] });
+      fs.writeFileSync(f.journalFile, text);
+      assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0, orphans: 0 }, JSON.stringify(bad).slice(0, 40));
+      assert.equal(fs.readFileSync(f.journalFile, 'utf8'), text, '장부 원문 보존');
+      assert.equal(f.marker().length, 1, '올바른 줄의 폴더도 지우지 않았다');
+    }
+  } finally { f.cleanup(); }
+});
+
+test('장부가 가득 차면 새로 옮기지 않고 폴더를 그대로 두며, 쓴 문서는 항상 다시 읽힌다', () => {
+  const f = backupFixture();
+  try {
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
+    const filler = i => ({ path: 'C:/nowhere/.codex-filler' + i, id: '9:' + (i + 1), parentId: '9:0' });
+    const rows = Array.from({ length: 1000 }, (_, i) => filler(i));
+    fs.writeFileSync(f.journalFile, JSON.stringify({ schemaVersion: 2, entries: rows }));
+    assert.deepEqual(claimNpmBackups(f.provider, before, f.state), { claimed: 0, renamed: 0 }, '가득 찬 장부에는 추가하지 않는다');
+    assert.ok(f.names().includes('.codex-Zz9Yy8Xx'), '폴더는 건드리지 않았다');
+    assert.equal(f.entries().length, 1000);
+    // 한 줄 여유가 있으면 정상 동작하고, 쓴 장부는 다음 정리에서 그대로 읽힌다.
+    fs.writeFileSync(f.journalFile, JSON.stringify({ schemaVersion: 2, entries: rows.slice(0, 999) }));
+    assert.deepEqual(claimNpmBackups(f.provider, before, f.state), { claimed: 1, renamed: 1 });
+    assert.equal(f.entries().length, 1000);
+    assert.equal(sweepNpmBackups(f.provider, f.state).removed, 1, '1000줄 장부도 정리가 거부되지 않는다');
   } finally { f.cleanup(); }
 });

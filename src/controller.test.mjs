@@ -401,3 +401,113 @@ test('중지 직후 다시 시작해도 옛 요청이 새 요청의 상태를 �
   assert.equal(f.controller.snapshot().selfUpdate.latest, '0.8.1');
   assert.equal(f.controller.snapshot().selfUpdate.state, 'ok');
 });
+
+// 취소 신호를 존중하는 가짜 확인: 호출마다 결과를 외부에서 정한다.
+function abortAwareCheck() {
+  const runs = [];
+  return {
+    runs,
+    selfUpdate: { current: '0.2.6', check: options => new Promise((resolve) => {
+      const run = { signal: options.signal, resolve };
+      runs.push(run);
+      options.signal.addEventListener('abort', () => resolve({ state: 'failed', latest: null, available: false }), { once: true });
+    }) }
+  };
+}
+
+test('수동 확인 중 설정 알림이 오면 요청을 무효로 하고, 같은 값이 확인돼도 새 요청 없이 이전 화면을 되살린다', async () => {
+  const a = abortAwareCheck();
+  const f = fixture({ selfUpdate: a.selfUpdate });
+  await f.controller.start();
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  a.runs[0].resolve({ state: 'ok', latest: '0.3.0', available: true }); // 첫 자동 확인 완료
+  await flush();
+  const settled = f.controller.snapshot().selfUpdate;
+  assert.equal(settled.latest, '0.3.0');
+  const manual = f.controller.checkSelfUpdate(); // 수동 확인 진행 중
+  await flush();
+  assert.equal(a.runs.length, 2);
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'checking');
+  f.controller.suspendUpdateCheck(); // 설정 알림: 요청 무효화
+  assert.equal(a.runs[1].signal.aborted, true);
+  await manual; await flush(); // 취소된 요청이 먼저 끝난다
+  f.controller.setUpdateCheckEnabled(true); // 같은 값 확인
+  await flush();
+  assert.equal(a.runs.length, 2, '세 번째 요청이 시작되지 않는다');
+  assert.deepEqual(f.controller.snapshot().selfUpdate, settled, '직전에 확정된 화면이 돌아온다(checking 아님)');
+});
+
+test('같은 값이 먼저 재확인되고 취소된 옛 요청이 나중에 끝나도 그 결과는 화면을 덮지 못한다', async () => {
+  const a = abortAwareCheck();
+  const f = fixture({ selfUpdate: a.selfUpdate });
+  await f.controller.start();
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  a.runs[0].resolve({ state: 'ok', latest: '0.3.0', available: true });
+  await flush();
+  const settled = f.controller.snapshot().selfUpdate;
+  void f.controller.checkSelfUpdate();
+  await flush();
+  f.controller.suspendUpdateCheck();
+  f.controller.setUpdateCheckEnabled(true); // 재확인이 먼저
+  a.runs[1].resolve({ state: 'ok', latest: '9.9.9', available: true }); // 옛 요청이 나중에 도착
+  await flush();
+  assert.equal(a.runs.length, 2);
+  assert.deepEqual(f.controller.snapshot().selfUpdate, settled);
+});
+
+test('수동 확인 중 꺼짐이 확인되면 꺼짐 화면이 유지되고 늦게 끝난 옛 결과가 덮어쓰지 못한다', async () => {
+  const a = abortAwareCheck();
+  const f = fixture({ selfUpdate: a.selfUpdate });
+  await f.controller.start();
+  f.controller.setUpdateCheckEnabled(false);
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'disabled');
+  void f.controller.checkSelfUpdate();
+  await flush();
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'checking');
+  f.controller.suspendUpdateCheck();
+  f.controller.setUpdateCheckEnabled(false);
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'disabled');
+  a.runs[0].resolve({ state: 'ok', latest: '0.3.0', available: true });
+  await flush();
+  assert.equal(f.controller.snapshot().selfUpdate.state, 'disabled', '늦은 결과가 꺼짐 화면을 덮지 못한다');
+  assert.equal(f.timers.size, 0);
+});
+
+test('처음 확인이 진행 중이던 중에 중단·재확인되면 보여 준 것이 없으므로 바로 다시 확인한다', async () => {
+  const a = abortAwareCheck();
+  const f = fixture({ selfUpdate: a.selfUpdate });
+  await f.controller.start();
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  assert.equal(a.runs.length, 1);
+  f.controller.suspendUpdateCheck();
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  assert.equal(a.runs.length, 2, '결과가 없던 상태이므로 새 요청');
+  a.runs[1].resolve({ state: 'ok', latest: '0.3.0', available: true });
+  await flush();
+  assert.equal(f.controller.snapshot().selfUpdate.latest, '0.3.0');
+  assert.ok([...f.timers.values()].some(t => t.delay === 24 * 60 * 60 * 1000), '24시간 예약');
+});
+
+test('중단된 동안 정지·재시작해도 같은 값이 확인되면 이전 화면과 24시간 예약이 돌아온다', async () => {
+  const a = abortAwareCheck();
+  const f = fixture({ selfUpdate: a.selfUpdate });
+  await f.controller.start();
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  a.runs[0].resolve({ state: 'ok', latest: '0.3.0', available: true });
+  await flush();
+  const settled = f.controller.snapshot().selfUpdate;
+  f.controller.suspendUpdateCheck();
+  f.controller.stop();
+  assert.equal(f.timers.size, 0, '정지가 예약을 지운다');
+  await f.controller.start();
+  f.controller.setUpdateCheckEnabled(true);
+  await flush();
+  assert.equal(a.runs.length, 1, '새 요청 없음');
+  assert.deepEqual(f.controller.snapshot().selfUpdate, settled);
+  assert.equal([...f.timers.values()].filter(t => t.delay === 24 * 60 * 60 * 1000).length, 1, '예약이 다시 걸린다');
+});

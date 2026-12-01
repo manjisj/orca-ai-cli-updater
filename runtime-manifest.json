@@ -9,8 +9,8 @@
     },
     {
       "path": "runtime/inventory.mjs",
-      "bytes": 26453,
-      "sha256": "7b7dda309f9e39e8e3a502cb3542e9909d3fba761bff349dc066c70e0bef5b3b"
+      "bytes": 27746,
+      "sha256": "3aad4d75178d3914640f9109072f1f76fba010e335316410ab9844703af5669b"
     },
     {
       "path": "runtime/platform.ps1",

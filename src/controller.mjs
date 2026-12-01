@@ -21,7 +21,7 @@ export function createController({
   // request can leave before the person's choice is known.
   // updateEnabled stays null until the worker has READ the setting: no request, automatic or manual, before that.
   let updateTimer = null, updateEnabled = null, updateChecking = false, updateAbort = null;
-  let updateSeq = 0, confirmedEnabled = null, suspended = null; // request ownership, last confirmed value, saved view while the setting is re-read
+  let updateSeq = 0, confirmedEnabled = null, suspended = null, settledView = null; // request ownership, last confirmed value, saved view while the setting is re-read
   if (selfUpdate) view.selfUpdate = { current: selfUpdate.current, latest: null, available: false, checkedAt: null, state: 'unchecked' };
 
   const snapshot = () => copy(view);
@@ -206,6 +206,7 @@ export function createController({
     const epoch = generation, run = ++updateSeq;
     const abort = new AbortController();
     updateAbort = abort;
+    if (view.selfUpdate.state !== 'checking') settledView = { ...view.selfUpdate }; // what to show again if this request is cancelled
     selfState({ state: 'checking' });
     publish();
     let result = null;
@@ -231,9 +232,15 @@ export function createController({
   // value is read. A failed read leaves this in place.
   function suspendUpdateCheck() {
     if (!selfUpdate || updateEnabled === null) return snapshot();
-    suspended = { enabled: updateEnabled, shown: { ...view.selfUpdate } };
+    // The view to bring back is the last SETTLED one, never "checking".
+    const shown = view.selfUpdate.state === 'checking' ? (settledView ?? { ...view.selfUpdate, state: 'unchecked' }) : { ...view.selfUpdate };
+    suspended = { enabled: updateEnabled, shown: { ...shown } };
     updateEnabled = null;
+    // Revoke the request in flight: it owns no flag, view or timer from here on.
+    ++updateSeq;
+    updateChecking = false;
     updateAbort?.abort();
+    updateAbort = null;
     selfState({ state: 'unchecked' });
     if (active) publish();
     return snapshot();
@@ -241,13 +248,16 @@ export function createController({
   // Applying the value that is already in effect does nothing: no new request, no timer reset.
   function setUpdateCheckEnabled(enabled) {
     if (!selfUpdate || typeof enabled !== 'boolean' || updateEnabled === enabled) return snapshot();
-    const resume = suspended && suspended.enabled === enabled && suspended.shown.state !== 'checking' ? suspended : null;
+    const resume = suspended && suspended.enabled === enabled ? suspended : null;
     suspended = null;
     updateEnabled = enabled;
     confirmedEnabled = enabled;
     if (resume) {
-      // The re-read confirmed the value from before: restore what was shown, no new request.
+      // The re-read confirmed the value from before: restore what was shown. A request is made only
+      // when nothing was ever shown; otherwise just make sure the daily timer is armed again.
       view.selfUpdate = { ...resume.shown };
+      if (active && enabled && view.selfUpdate.checkedAt === null) void checkSelfUpdate(false);
+      else if (active && enabled && updateTimer === null) scheduleUpdateCheck();
       if (active) publish();
       return snapshot();
     }

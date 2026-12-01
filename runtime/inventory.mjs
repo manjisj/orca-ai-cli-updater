@@ -139,6 +139,7 @@ function findNode(roots) {
 // is left in place (and counted), never guessed.
 const BACKUP_JOURNAL = 'npm-backups.json';
 const BACKUP_MARK = '.acu-back-';
+const MAX_JOURNAL_ENTRIES = 1000;
 
 function backupNames(provider) {
   const base = path.basename(provider.packageDir);
@@ -196,16 +197,17 @@ function readJournal(root) {
   } catch (error) { return error?.code === 'ENOENT' ? { ok: true, entries: [] } : invalid; }
   try {
     const value = JSON.parse(text);
-    if (!value || typeof value !== 'object' || value.schemaVersion !== 2 || !Array.isArray(value.entries) || value.entries.length > 1000) return invalid;
+    if (!value || typeof value !== 'object' || value.schemaVersion !== 2 || !Array.isArray(value.entries) || value.entries.length > MAX_JOURNAL_ENTRIES) return invalid;
     const identity = /^\d{1,20}:\d{1,20}$/;
     for (const entry of value.entries) {
-      if (!entry || typeof entry !== 'object' || typeof entry.path !== 'string' || entry.path.length > 520 || !/^[A-Za-z]:[\\/]/.test(entry.path) || !identity.test(entry.id) || !identity.test(entry.parentId)) return invalid;
+      if (!entry || typeof entry !== 'object' || typeof entry.path !== 'string' || entry.path.length > 520 || !/^[A-Za-z]:[\\/]/.test(entry.path) || typeof entry.id !== 'string' || typeof entry.parentId !== 'string' || !identity.test(entry.id) || !identity.test(entry.parentId)) return invalid;
     }
     return { ok: true, entries: value.entries.map(entry => ({ path: entry.path, id: entry.id, parentId: entry.parentId })) };
   } catch { return invalid; }
 }
 
 function writeJournal(root, entries) {
+  if (entries.length > MAX_JOURNAL_ENTRIES) return false; // never write a document the reader would refuse
   try { atomicJson(path.join(root, BACKUP_JOURNAL), { schemaVersion: 2, entries }); return true; } catch { return false; }
 }
 
@@ -244,6 +246,7 @@ export function claimNpmBackups(provider, before, root, rename = fs.renameSync) 
     const entries = [...journal.entries];
     for (const name of childDirs(parent)) {
       if (!npm.test(name)) continue;
+      if (entries.length >= MAX_JOURNAL_ENTRIES) break; // the journal is full: leave the folder untouched
       const original = path.join(parent, name);
       if (!isWithin(original, parent) || samePath(original, provider.packageDir)) continue;
       if (directoryIdentity(original) !== before.packageId) continue; // not the folder npm retired
@@ -257,6 +260,21 @@ export function claimNpmBackups(provider, before, root, rename = fs.renameSync) 
     }
   } catch { /* Claiming never changes the update result. */ }
   return result;
+}
+
+// Looks for a marker-named folder that carries `id`: 'match', definitive 'none', or 'incomplete'
+// when a listing or a lookup failed (then nothing may be concluded).
+function findOwnedByIdentity(parent, owned, id) {
+  let names;
+  try { names = childDirs(parent); } catch { return { state: 'incomplete' }; }
+  let incomplete = false;
+  for (const name of names) {
+    if (!owned.test(name)) continue;
+    const found = readEntry(path.join(parent, name));
+    if (found === 'error') { incomplete = true; continue; }
+    if (found !== 'missing' && found.id === id) return { state: 'match', name };
+  }
+  return { state: incomplete ? 'incomplete' : 'none' };
 }
 
 // Delete only journaled folders whose identity, parent and name shape still match. Paths are built
@@ -282,17 +300,20 @@ export function sweepNpmBackups(provider, root, remove = fs.rmSync) {
       if (!parentId || parentId !== entry.parentId) { keep.push(entry); result.kept++; known.add(name.toLowerCase()); continue; } // way to it unverified: do not even look
       let target = path.join(parent, name);
       let found = readEntry(target);
-      if (found === 'missing') {
-        // Renamed after the journal was written (an interrupted claim): find it again by identity.
-        let moved = null;
-        try { moved = childDirs(parent).find(candidate => owned.test(candidate) && readEntry(path.join(parent, candidate))?.id === entry.id) ?? null; } catch { moved = null; }
-        if (!moved) continue; // gone: forget the entry
-        target = path.join(parent, moved);
+      if (found === 'error') { keep.push(entry); result.kept++; known.add(name.toLowerCase()); continue; } // unreadable for now: retry later
+      if (found === 'missing' || found.id !== entry.id) {
+        // Gone, or something else sits there now. Renamed after the journal was written (an
+        // interrupted claim)? Find it again by identity. An incomplete search proves nothing: the
+        // entry is kept and retried, never forgotten.
+        const search = findOwnedByIdentity(parent, owned, entry.id);
+        if (search.state === 'incomplete') { keep.push(entry); result.kept++; known.add(name.toLowerCase()); continue; }
+        if (search.state === 'none') continue; // gone, or replaced by something that is not ours
+        target = path.join(parent, search.name);
         found = readEntry(target);
-      }
-      known.add(path.basename(target).toLowerCase());
-      if (found === 'error') { keep.push(entry); result.kept++; continue; } // unreadable for now: retry later
-      if (found === 'missing' || found.id !== entry.id) continue; // replaced by something else: not ours any more
+        known.add(search.name.toLowerCase());
+        if (found === 'error') { keep.push(entry); result.kept++; continue; }
+        if (found === 'missing' || found.id !== entry.id) continue;
+      } else known.add(name.toLowerCase());
       if (samePath(target, provider.packageDir)) { keep.push(entry); result.kept++; continue; }
       try { remove(target, { recursive: true, force: true }); } catch { /* In use or protected: retry later. */ }
       if (readEntry(target) === 'missing') result.removed++;
