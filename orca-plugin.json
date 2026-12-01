@@ -26,7 +26,7 @@
     ],
     "settings": [
       { "key": "automaticEnabled", "title": "하루 한 번 자동 업데이트", "description": "Orca가 켜져 있는 동안 두 CLI를 하루 한 번 처리합니다. 실패한 날도 자동 반복하지 않습니다.", "type": "boolean", "default": false },
-      { "key": "updateCheckEnabled", "title": "플러그인 새 버전 확인", "description": "하루 한 번 공개 저장소의 매니페스트(orca-plugin.json)를 가져와 이 플러그인의 새 버전이 있는지 확인합니다. 설치하지 않으며 다른 정보는 보내지 않습니다.", "type": "boolean", "default": true }
+      { "key": "updateCheckEnabled", "title": "플러그인 새 버전 확인", "description": "플러그인이 시작될 때와 이후 24시간마다 공개 저장소의 매니페스트(orca-plugin.json)를 가져와 이 플러그인의 새 버전이 있는지 확인합니다. 설치하지 않으며 다른 정보는 보내지 않습니다.", "type": "boolean", "default": true }
     ],
     "statusBarItems": [
       { "id": "updater-status", "text": "CLI 업데이트", "icon": "package", "tooltip": "오른쪽 AI CLI 업데이트 패널에서 결과를 확인하세요.", "command": "updater.summary" }

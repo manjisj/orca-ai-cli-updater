@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { PROVIDERS, busyReason, childEnvironment, executeBatch, locked, npmOutcome, runningInPackage } from '../runtime/core.mjs';
-import { claimNpmBackups, npmInstall, snapshotBackupParent, sweepNpmBackups, updateCommand, updateEnvironment } from '../runtime/inventory.mjs';
+import { claimNpmBackups, finishNpmBackups, npmInstall, snapshotBackupParent, sweepNpmBackups, updateCommand, updateEnvironment } from '../runtime/inventory.mjs';
 
 const prefix = path.join(os.tmpdir(), 'ai-cli-updater-tests', 'npm-user', 'AppData', 'Roaming', 'npm');
 const nodeExe = path.join(os.tmpdir(), 'ai-cli-updater-tests', 'nodejs', 'node.exe');
@@ -76,65 +76,78 @@ function backupFixture() {
   fs.mkdirSync(state);
   const modules = path.join(root, 'prefix', 'node_modules', '@openai');
   const pkgDir = path.join(modules, 'codex');
-  const make = name => { const dir = path.join(modules, name); fs.mkdirSync(path.join(dir, 'bin'), { recursive: true }); fs.writeFileSync(path.join(dir, 'bin', 'x.txt'), 'x'); return dir; };
+  const make = (name, dir = modules) => { const target = path.join(dir, name); fs.mkdirSync(path.join(target, 'bin'), { recursive: true }); fs.writeFileSync(path.join(target, 'bin', 'x.txt'), 'x'); return target; };
   make('codex');
   const journalFile = path.join(state, 'npm-backups.json');
   return {
-    root, state, modules, pkgDir, make, provider: { manager: 'npm', packageDir: pkgDir },
+    root, state, modules, pkgDir, make, journalFile, provider: { manager: 'npm', packageDir: pkgDir },
+    // What npm does for an update: retire the installed package by RENAMING it, then place a fresh copy.
+    retire(name) { fs.renameSync(pkgDir, path.join(modules, name)); make('codex'); },
     entries: () => JSON.parse(fs.readFileSync(journalFile, 'utf8')).entries,
     names: () => fs.readdirSync(modules).sort(),
+    marker: () => fs.readdirSync(modules).filter(n => /^\.acu-back-codex-[0-9a-f]{8}$/.test(n)),
     cleanup: () => fs.rmSync(root, { recursive: true, force: true })
   };
 }
 
-test('npm 백업은 이번 실행에서 새로 생긴 npm 형태 폴더만 이름표를 붙여 장부에 올린다', () => {
+test('백업은 업데이트 직전 패키지 폴더와 같은 식별 번호를 가진 형제 폴더만 이름표를 붙여 장부에 올린다', () => {
   const f = backupFixture();
   try {
-    // 실행 전부터 있던 폴더는 이름이 비슷해도 소유를 증명할 수 없으므로 후보가 아니다.
     f.make('.codex-abcdef'); f.make('.codex-AbCd1234');
     const before = snapshotBackupParent(f.provider);
-    assert.ok(before instanceof Set && before.has('codex') && before.has('.codex-abcdef'));
-    f.make('.codex-Zz9Yy8Xx');      // 실행 중 새로 생긴 npm 형태: 대상
-    f.make('.codex-newlook');       // 새로 생겼지만 8자가 아님: 대상 아님
-    f.make('notes');                // 새로 생긴 무관한 폴더: 대상 아님
-    const result = claimNpmBackups(f.provider, before, f.state);
-    assert.deepEqual(result, { claimed: 1, renamed: 1 });
-    const names = f.names();
-    assert.equal(names.filter(n => /^\.acu-back-codex-[a-z0-9]{8}$/.test(n)).length, 1, '이름표가 붙은 폴더 1개');
-    assert.ok(!names.includes('.codex-Zz9Yy8Xx'), '원래 npm 이름은 사라짐');
-    for (const kept of ['codex', '.codex-abcdef', '.codex-AbCd1234', '.codex-newlook', 'notes']) assert.ok(names.includes(kept), kept + ' 보존');
-    const entries = f.entries();
-    assert.equal(entries.length, 1);
-    assert.equal(path.dirname(entries[0]), f.modules);
+    assert.ok(before.names.has('.codex-abcdef') && before.packageId && before.parentId);
+    f.retire('.codex-Zz9Yy8Xx');   // npm이 옮긴 옛 패키지 폴더: 대상
+    f.make('.codex-Foreign8');     // 실행 중 다른 곳에서 생긴 npm 형태 폴더: 식별 번호가 달라 대상 아님
+    f.make('notes');
+    assert.deepEqual(claimNpmBackups(f.provider, before, f.state), { claimed: 1, renamed: 1 });
+    assert.equal(f.marker().length, 1);
+    assert.ok(!f.names().includes('.codex-Zz9Yy8Xx'));
+    for (const kept of ['codex', '.codex-abcdef', '.codex-AbCd1234', '.codex-Foreign8', 'notes']) assert.ok(f.names().includes(kept), kept + ' 보존');
+    const [entry] = f.entries();
+    assert.equal(f.entries().length, 1);
+    assert.equal(entry.path, path.join(f.modules, f.marker()[0]));
+    assert.equal(entry.id, before.packageId);
+    assert.equal(entry.parentId, before.parentId);
   } finally { f.cleanup(); }
 });
 
-test('정리는 장부에 올린 폴더만 지우고 기존 폴더와 사용자 폴더는 건드리지 않는다', () => {
+test('이전부터 있던 폴더는 이름이 바뀌거나 대소문자만 달라져도 새 폴더로 오인하지 않는다', () => {
   const f = backupFixture();
   try {
-    f.make('.codex-abcdef'); f.make('.codex-AbCd1234');
+    f.make('.codex-AbCd1234');
     const before = snapshotBackupParent(f.provider);
-    f.make('.codex-Zz9Yy8Xx');
+    fs.renameSync(path.join(f.modules, '.codex-AbCd1234'), path.join(f.modules, '.codex-abcd1234'));
+    f.make('.codex-Zz9Yy8Xx'); // 새로 생겼지만 패키지 폴더의 식별 번호가 아님
+    assert.deepEqual(claimNpmBackups(f.provider, before, f.state), { claimed: 0, renamed: 0 });
+    assert.equal(f.marker().length, 0);
+    assert.ok(!fs.existsSync(f.journalFile), '장부를 만들지 않는다');
+  } finally { f.cleanup(); }
+});
+
+test('정리는 식별 번호가 맞는 장부 항목만 지우고 기존 폴더와 사용자 폴더는 건드리지 않는다', () => {
+  const f = backupFixture();
+  try {
+    f.make('.codex-abcdef');
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
     claimNpmBackups(f.provider, before, f.state);
-    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 1, kept: 0 });
-    assert.deepEqual(f.names(), ['.codex-AbCd1234', '.codex-abcdef', 'codex'].sort());
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 1, kept: 0, orphans: 0 });
+    assert.deepEqual(f.names(), ['.codex-abcdef', 'codex']);
     assert.ok(fs.existsSync(path.join(f.modules, '.codex-abcdef', 'bin', 'x.txt')), '사용자 폴더의 데이터는 그대로');
-    assert.deepEqual(f.entries(), [], '지운 항목은 장부에서 빠진다');
-    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0 });
     assert.ok(fs.existsSync(path.join(f.pkgDir, 'bin', 'x.txt')), '실제 패키지는 그대로');
+    assert.deepEqual(f.entries(), []);
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0, orphans: 0 });
   } finally { f.cleanup(); }
 });
 
-test('이름 변경이 실패하면 npm 이름 그대로 장부에 두고 다음 정리에서 지운다', () => {
+test('이름 변경이 실패하면 npm 이름 그대로 장부에 두고, 식별 번호를 다시 확인한 뒤 다음 정리에서 지운다', () => {
   const f = backupFixture();
   try {
     const before = snapshotBackupParent(f.provider);
-    f.make('.codex-Zz9Yy8Xx');
-    const result = claimNpmBackups(f.provider, before, f.state, () => { throw new Error('EBUSY'); });
-    assert.deepEqual(result, { claimed: 1, renamed: 0 });
-    assert.deepEqual(f.entries(), [path.join(f.modules, '.codex-Zz9Yy8Xx')]);
-    assert.ok(f.names().includes('.codex-Zz9Yy8Xx'));
-    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 1, kept: 0 });
+    f.retire('.codex-Zz9Yy8Xx');
+    assert.deepEqual(claimNpmBackups(f.provider, before, f.state, () => { throw new Error('EBUSY'); }), { claimed: 1, renamed: 0 });
+    assert.deepEqual(f.entries().map(e => e.path), [path.join(f.modules, '.codex-Zz9Yy8Xx')]);
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 1, kept: 0, orphans: 0 });
     assert.ok(!f.names().includes('.codex-Zz9Yy8Xx'));
   } finally { f.cleanup(); }
 });
@@ -143,48 +156,133 @@ test('삭제가 막히면 지우지 않은 채 장부에 남겨 다음 실행에
   const f = backupFixture();
   try {
     const before = snapshotBackupParent(f.provider);
-    f.make('.codex-Zz9Yy8Xx');
+    f.retire('.codex-Zz9Yy8Xx');
     claimNpmBackups(f.provider, before, f.state);
-    const marked = f.entries()[0];
-    assert.deepEqual(sweepNpmBackups(f.provider, f.state, () => { throw new Error('EPERM'); }), { removed: 0, kept: 1 });
-    assert.deepEqual(f.entries(), [marked], '장부 유지');
-    assert.ok(fs.existsSync(marked));
-    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 1, kept: 0 }, '다음 실행에서 삭제');
-    assert.ok(!fs.existsSync(marked));
+    const [entry] = f.entries();
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state, () => { throw new Error('EPERM'); }), { removed: 0, kept: 1, orphans: 0 });
+    assert.deepEqual(f.entries(), [entry], '장부 유지');
+    assert.ok(fs.existsSync(entry.path));
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 1, kept: 0, orphans: 0 }, '다음 실행에서 삭제');
+    assert.ok(!fs.existsSync(entry.path));
   } finally { f.cleanup(); }
 });
 
-test('장부가 틀리거나 링크를 가리켜도 장부 밖 데이터는 지우지 않는다', () => {
+test('같은 이름 자리에 다른 폴더가 새로 생기면 식별 번호가 달라 지우지 않고 장부에서만 뺀다', () => {
   const f = backupFixture();
   try {
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
+    claimNpmBackups(f.provider, before, f.state);
+    const [entry] = f.entries();
+    fs.rmSync(entry.path, { recursive: true, force: true });
+    fs.mkdirSync(path.join(entry.path, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(entry.path, 'bin', 'precious.txt'), 'mine');
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0, orphans: 0 });
+    assert.ok(fs.existsSync(path.join(entry.path, 'bin', 'precious.txt')), '바뀐 폴더의 데이터 보존');
+    assert.deepEqual(f.entries(), []);
+  } finally { f.cleanup(); }
+});
+
+test('위조된 장부 항목과 장부에 없는 이름표 폴더는 절대 지우지 않는다', () => {
+  const f = backupFixture();
+  try {
+    const user = f.make('.codex-abcdef');
+    const orphan = f.make('.acu-back-codex-0a1b2c3d');
     const outside = path.join(f.root, 'outside-data');
     fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, 'precious.txt'), 'data');
-    const junction = path.join(f.modules, '.acu-back-codex-aaaaaaaa');
-    fs.symlinkSync(outside, junction, 'junction');
-    f.make('.codex-abcdef');
-    // 장부: 링크, 이름이 비슷한 사용자 폴더, 다른 폴더 안의 항목, 상대 경로
-    fs.writeFileSync(path.join(f.state, 'npm-backups.json'), JSON.stringify({ schemaVersion: 1, entries: [junction, path.join(f.modules, '.codex-abcdef'), path.join(outside, 'precious.txt'), 'relative'] }));
-    sweepNpmBackups(f.provider, f.state);
-    assert.ok(fs.existsSync(path.join(outside, 'precious.txt')), '링크 대상의 데이터 보존');
-    assert.ok(fs.existsSync(path.join(f.modules, '.codex-abcdef', 'bin', 'x.txt')), '비슷한 이름의 사용자 폴더 보존');
-    assert.ok(fs.existsSync(f.pkgDir), '실제 패키지 보존');
+    const forged = id => ({ id, parentId: 'x:1' });
+    fs.writeFileSync(f.journalFile, JSON.stringify({ schemaVersion: 2, entries: [
+      { path: 'relative', ...forged('1:1') }, { path: '\\rooted', ...forged('1:1') }, { path: path.join(outside, 'precious.txt'), ...forged('1:1') },
+      { path: user, ...forged('1:1') }, { path: orphan, ...forged('1:1') }, 'not-an-object', { path: user }
+    ] }));
+    const result = sweepNpmBackups(f.provider, f.state);
+    assert.equal(result.removed, 0);
+    assert.ok(fs.existsSync(path.join(outside, 'precious.txt')));
+    assert.ok(fs.existsSync(path.join(user, 'bin', 'x.txt')), '식별 번호가 맞지 않는 사용자 폴더 보존');
+    assert.ok(fs.existsSync(path.join(orphan, 'bin', 'x.txt')), '위조 항목의 이름표 폴더 보존');
+    // 장부에 올바른 항목이 없는 이름표 폴더는 세기만 한다.
+    fs.rmSync(f.journalFile);
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0, orphans: 1 });
+    assert.ok(fs.existsSync(path.join(orphan, 'bin', 'x.txt')));
   } finally { f.cleanup(); }
 });
 
-test('장부가 없거나 깨져도 오류 없이 지나가고, 이름표가 붙은 폴더는 장부 없이도 지운다', () => {
+test('상위 폴더가 정션으로 바뀌면 시작하지도 이어가지도 않고 바깥 데이터는 그대로 둔다', () => {
   const f = backupFixture();
   try {
-    f.make('.codex-abcdef');
-    const owned = f.make('.acu-back-codex-0a1b2c3d');
-    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 1, kept: 0 }, '장부 없이도 이름표 폴더 삭제');
-    assert.ok(!fs.existsSync(owned));
-    fs.writeFileSync(path.join(f.state, 'npm-backups.json'), '{broken');
-    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0 });
-    assert.ok(f.names().includes('.codex-abcdef'));
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
+    claimNpmBackups(f.provider, before, f.state);
+    const [entry] = f.entries();
+    // 상위(@openai) 폴더를 치우고 바깥 폴더를 가리키는 정션으로 대체한다. 바깥에 같은 이름의 폴더와 데이터를 둔다.
+    const outside = path.join(f.root, 'outside-scope');
+    fs.mkdirSync(outside);
+    const lookalike = path.join(outside, path.basename(entry.path));
+    fs.mkdirSync(path.join(lookalike, 'bin'), { recursive: true }); fs.writeFileSync(path.join(lookalike, 'bin', 'precious.txt'), 'data');
+    fs.renameSync(f.modules, path.join(f.root, 'moved-scope'));
+    fs.symlinkSync(outside, f.modules, 'junction');
+    assert.equal(snapshotBackupParent(f.provider), null, '정션 상위 폴더는 시작하지 않는다');
+    assert.deepEqual(claimNpmBackups(f.provider, before, f.state), { claimed: 0, renamed: 0 }, '실행 중 바뀐 상위 폴더는 이어가지 않는다');
+    const result = sweepNpmBackups(f.provider, f.state);
+    assert.equal(result.removed, 0);
+    assert.ok(fs.existsSync(path.join(lookalike, 'bin', 'precious.txt')), '정션 바깥 데이터 보존');
+    assert.equal(JSON.parse(fs.readFileSync(f.journalFile, 'utf8')).entries.length, 1, '확인할 수 없는 항목은 장부에 남긴다');
+  } finally { f.cleanup(); }
+});
+
+test('장부가 깨졌거나 읽을 수 없으면 쓰지도 덮어쓰지도 않고, 없으면 빈 장부로 본다', () => {
+  const f = backupFixture();
+  try {
+    const before = snapshotBackupParent(f.provider);
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0, orphans: 0 }, '장부 없음');
+    f.retire('.codex-Zz9Yy8Xx');
+    fs.writeFileSync(f.journalFile, '{broken');
+    assert.deepEqual(claimNpmBackups(f.provider, before, f.state), { claimed: 0, renamed: 0 }, '깨진 장부에는 추가하지 않는다');
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0, orphans: 0 });
+    assert.equal(fs.readFileSync(f.journalFile, 'utf8'), '{broken', '장부 원문 보존');
+    fs.writeFileSync(f.journalFile, JSON.stringify({ schemaVersion: 2, entries: 'oops' }));
+    assert.deepEqual(sweepNpmBackups(f.provider, f.state), { removed: 0, kept: 0, orphans: 0 });
+    assert.equal(JSON.parse(fs.readFileSync(f.journalFile, 'utf8')).entries, 'oops');
+    assert.ok(f.names().includes('.codex-Zz9Yy8Xx'), '아무것도 지우지 않았다');
+  } finally { f.cleanup(); }
+});
+
+test('npm 실행이 비정상으로 끝나면 이름표도 정리도 하지 않고, 정상 종료일 때만 둘 다 한다', () => {
+  const none = { removed: 0, kept: 0, orphans: 0 };
+  for (const abnormal of [{ code: 1 }, { code: 0, timedOut: true }, { code: 0, capped: true }, { code: null, launchError: true }, undefined]) {
+    const f = backupFixture();
+    try {
+      // 이전 실행에서 장부에 올린 폴더가 있다. 실패한 실행 뒤에는 npm이 롤백에 쓸 수 있으니 건드리지 않는다.
+      const first = snapshotBackupParent(f.provider);
+      f.retire('.codex-Old11111');
+      claimNpmBackups(f.provider, first, f.state);
+      const [previous] = f.entries();
+      const before = snapshotBackupParent(f.provider);
+      f.retire('.codex-New22222');
+      assert.deepEqual(finishNpmBackups(f.provider, before, f.state, abnormal, none), none);
+      assert.ok(fs.existsSync(previous.path), '이전 항목 유지: ' + JSON.stringify(abnormal));
+      assert.ok(f.names().includes('.codex-New22222'), '방금 옮겨진 폴더는 그대로');
+      assert.equal(f.entries().length, 1);
+    } finally { f.cleanup(); }
+  }
+  const f = backupFixture();
+  try {
+    const before = snapshotBackupParent(f.provider);
+    f.retire('.codex-Zz9Yy8Xx');
+    const cleanup = finishNpmBackups(f.provider, before, f.state, { code: 0, timedOut: false, capped: false }, { removed: 1, kept: 0, orphans: 0 });
+    assert.deepEqual(cleanup, { removed: 2, kept: 0, orphans: 0 });
+    assert.deepEqual(f.names(), ['codex']);
+  } finally { f.cleanup(); }
+});
+
+test('시작 전 목록은 네이티브·없는 폴더·정션 상위 폴더에서 비어 있다', () => {
+  const f = backupFixture();
+  try {
     assert.equal(snapshotBackupParent({ packageDir: f.pkgDir }), null, '네이티브는 해당 없음');
-    assert.equal(snapshotBackupParent({ manager: 'npm', packageDir: path.join(f.root, 'missing', 'pkg') }), null, '폴더 없음');
-    assert.deepEqual(claimNpmBackups(f.provider, null, f.state), { claimed: 0, renamed: 0 }, '실행 전 목록이 없으면 아무것도 잡지 않는다');
-    assert.deepEqual(sweepNpmBackups({ packageDir: f.pkgDir }, f.state), { removed: 0, kept: 0 }, '네이티브는 해당 없음');
+    assert.equal(snapshotBackupParent({ manager: 'npm', packageDir: path.join(f.root, 'missing', 'pkg') }), null);
+    assert.deepEqual(claimNpmBackups(f.provider, null, f.state), { claimed: 0, renamed: 0 });
+    assert.deepEqual(sweepNpmBackups({ packageDir: f.pkgDir }, f.state), { removed: 0, kept: 0, orphans: 0 });
+    assert.deepEqual(sweepNpmBackups(f.provider, undefined), { removed: 0, kept: 0, orphans: 0 }, '상태 폴더를 모르면 아무것도 하지 않는다');
   } finally { f.cleanup(); }
 });
 
@@ -242,7 +340,7 @@ test('일괄 처리는 npm 설치에 npm 판정을 쓰고 실행 중이어도 �
   });
   assert.equal(withRunning.providers[0].status, 'updated');
   assert.match(withRunning.providers[0].reason, /실행 중이던 3개 프로세스는 재시작 후 새 버전 사용/);
-  assert.match(withRunning.providers[0].reason, /남은 백업 폴더 1개 정리, 1개는 사용 중이라 보류/);
+  assert.match(withRunning.providers[0].reason, /npm 백업 폴더 1개 정리, 1개는 지우지 못해 다음 업데이트 때 다시 시도/);
   // 변경 없음에는 재시작 안내를 붙이지 않는다.
   const same = await executeBatch([base], running, { ...actions({ current: '1.2.3' }), runtime: async () => running, update: async () => command(), version: async () => '1.2.3' });
   assert.equal(same.providers[0].status, 'unchanged');

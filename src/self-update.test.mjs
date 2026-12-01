@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { SELF_UPDATE, checkSelfUpdate, createSelfUpdate, isNewer, parseRemoteVersion } from './self-update.mjs';
 
 const manifest = (extra = {}) => JSON.stringify({ id: 'ai-cli-updater', version: '0.3.0', ...extra });
-const textResponse = (body, init = {}) => ({ ok: true, headers: { get: () => null }, text: async () => body, ...init });
+const textResponse = (body, init = {}) => ({ ok: true, headers: { get: name => (name === 'content-length' ? String(Buffer.byteLength(body)) : null) }, text: async () => body, ...init });
 const streamResponse = chunks => ({
   ok: true, headers: { get: () => null },
   body: { getReader() { let i = 0, cancelled = false; return { read: async () => (i < chunks.length && !cancelled ? { done: false, value: chunks[i++] } : { done: true }), cancel: async () => { cancelled = true; } }; } }
@@ -18,7 +18,7 @@ test('원격 매니페스트는 id와 엄격한 x.y.z 버전이 맞을 때만 �
   assert.equal(parseRemoteVersion(manifest({ version: '12.0.345' })), '12.0.345');
   for (const bad of [
     manifest({ id: 'other' }), manifest({ id: undefined }), manifest({ version: '0.3' }), manifest({ version: '0.3.0-beta' }),
-    manifest({ version: '1.2.3; rm -rf' }), manifest({ version: 5 }), manifest({ version: '00000.1.1' }), '{broken', '[]', 'null', '', 'x'.repeat(70000)
+    manifest({ version: '1.2.3; rm -rf' }), manifest({ version: 5 }), manifest({ version: '00000.1.1' }), manifest({ version: '01.002.0' }), manifest({ version: '1.02.3' }), manifest({ version: '0.0.00' }), '{broken', '[]', 'null', '', 'x'.repeat(70000)
   ]) assert.equal(parseRemoteVersion(bad), null, String(bad).slice(0, 40));
   assert.equal(parseRemoteVersion(undefined), null);
 });
@@ -97,5 +97,36 @@ test('운영 팩토리는 설치된 매니페스트의 id와 버전을 읽고 �
     assert.equal(createSelfUpdate({ manifestUrl: write('nover.json', JSON.stringify({ id: 'ai-cli-updater' })) }), null);
     assert.equal(createSelfUpdate({ manifestUrl: write('broken.json', '{') }), null);
     assert.equal(createSelfUpdate({ manifestUrl: pathToFileURL(path.join(dir, 'missing.json')) }), null);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('길이를 알 수 없고 스트림도 아닌 응답 본문은 한도를 확인할 수 없어 받지 않는다', async () => {
+  const failed = { state: 'failed', latest: null, available: false };
+  let read = false;
+  const unbounded = { ok: true, headers: { get: () => null }, text: async () => { read = true; return manifest(); } };
+  assert.deepEqual(await checkSelfUpdate({ current: '0.2.6', fetchImpl: async () => unbounded }), failed);
+  assert.equal(read, false, '본문을 읽지 않는다');
+  for (const declared of ['0', 'abc', '-5', '65537']) {
+    const bad = { ok: true, headers: { get: name => (name === 'content-length' ? declared : null) }, text: async () => manifest() };
+    assert.deepEqual(await checkSelfUpdate({ current: '0.2.6', fetchImpl: async () => bad }), failed, declared);
+  }
+});
+
+test('호출자가 넘긴 취소 신호가 요청을 끊고 결과를 실패로 만든다', async () => {
+  const controller = new AbortController();
+  let seen;
+  const fetchImpl = (url, { signal }) => new Promise((resolve, reject) => { seen = signal; signal.addEventListener('abort', () => reject(signal.reason)); });
+  const pending = checkSelfUpdate({ current: '0.2.6', fetchImpl, signal: controller.signal, timeoutMs: 60000 });
+  controller.abort();
+  assert.deepEqual(await pending, { state: 'failed', latest: null, available: false });
+  assert.equal(seen.aborted, true);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-cli-updater-self-'));
+  try {
+    const file = path.join(dir, 'm.json'); fs.writeFileSync(file, JSON.stringify({ id: 'ai-cli-updater', version: '0.2.6' }));
+    let received;
+    const made = createSelfUpdate({ manifestUrl: pathToFileURL(file), fetchImpl: async (url, options) => { received = options.signal; return textResponse(manifest()); } });
+    const external = new AbortController();
+    await made.check({ signal: external.signal });
+    assert.ok(received instanceof AbortSignal);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

@@ -1,16 +1,16 @@
 {
   "schemaVersion": 1,
-  "description": "이 저장소 runtime/ 소스와 같은 바이트의 검증된 실행기(0.2.6: npm 전역 설치 어댑터, 실행 중 교체와 백업 폴더 정리)",
+  "description": "이 저장소 runtime/ 소스와 같은 바이트의 검증된 실행기(0.2.7: npm 전역 설치 어댑터, 실행 중 교체, 파일 식별 번호로 확인하는 백업 폴더 정리)",
   "files": [
     {
       "path": "runtime/core.mjs",
-      "bytes": 32841,
-      "sha256": "cedb8af3fde0c3f46c651b82e509b3a00f9746beb74bb27312f7474bb7a0e899"
+      "bytes": 33052,
+      "sha256": "87670b1a169d8d6e626a22f4cfded2641139c3255dd2e7e4288625e91dc31895"
     },
     {
       "path": "runtime/inventory.mjs",
-      "bytes": 20662,
-      "sha256": "31ea6a6ce6979df8d40397f6c4069ee481cfe5c7719ff37a87955e2c1dd761b6"
+      "bytes": 24447,
+      "sha256": "612ed50e1ecb348549a1e96f768f3d617ee0e3a6d62fc8e9e58827b5c89fd96c"
     },
     {
       "path": "runtime/platform.ps1",
@@ -29,8 +29,8 @@
     },
     {
       "path": "runtime/native-batch.mjs",
-      "bytes": 1761,
-      "sha256": "4de4c26ae1777e1a110a2a956fae3fc2766534d945e44a816d3ceb5309475d85"
+      "bytes": 1459,
+      "sha256": "55c6ca0bdbe1934a1b491dd3efbf5483885e51a2cdf0996152895b70fae670a9"
     }
   ]
 }

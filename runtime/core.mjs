@@ -482,7 +482,7 @@ export async function executeBatch(providers, runtime, actions) {
       Object.assign(row, fresh.manager === 'npm' ? npmOutcome(row.before, after, command) : outcome(row.before, after, command, fresh.id));
       row.command = { executable: fresh.executable, args: fresh.manager === 'npm' ? ['npm', 'install', '-g'] : ['update'], code: command.code, timedOut: command.timedOut, capped: command.capped, outputBytes: command.bytes };
       if (row.status === 'updated' && running > 0) row.reason += `; 실행 중이던 ${running}개 프로세스는 재시작 후 새 버전 사용`;
-      if (fresh.manager === 'npm' && command.cleanup && (command.cleanup.removed > 0 || command.cleanup.kept > 0)) row.reason += `; 남은 백업 폴더 ${command.cleanup.removed}개 정리${command.cleanup.kept > 0 ? `, ${command.cleanup.kept}개는 사용 중이라 보류` : ''}`;
+      if (fresh.manager === 'npm' && command.cleanup && (command.cleanup.removed > 0 || command.cleanup.kept > 0 || command.cleanup.orphans > 0)) row.reason += `; npm 백업 폴더 ${command.cleanup.removed}개 정리${command.cleanup.kept > 0 ? `, ${command.cleanup.kept}개는 지우지 못해 다음 업데이트 때 다시 시도` : ''}${command.cleanup.orphans > 0 ? `; 장부에 없는 .acu-back 폴더 ${command.cleanup.orphans}개는 직접 확인 필요(자동 삭제 안 함)` : ''}`;
       // Raw vendor output is deliberately never stored, even in local detail logs.
     } catch { row.status = 'failed'; row.reason = '설치 경로·서명 또는 버전 재검사 실패'; }
   }

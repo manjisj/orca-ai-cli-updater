@@ -177,3 +177,50 @@ test('자기 업데이트 의존성이 없으면 새 버전 확인 처리기는 
     assert.equal(answer.selfUpdate, undefined);
   } finally { deactivate(); }
 });
+
+test('설정 읽기가 실패하거나 이상한 값이면 새 버전 확인을 열지 않고, 수동 요청도 설정을 읽기 전에는 무시한다', async () => {
+  for (const mode of ['reject', 'string', 'null', 'object']) {
+    const u = updateFixture(true);
+    try {
+      u.f.orca.settings.get = async key => {
+        if (key !== 'updateCheckEnabled') return false;
+        if (mode === 'reject') throw new Error('settings unavailable');
+        return mode === 'string' ? 'false' : mode === 'null' ? null : {};
+      };
+      await createWorker(() => u.f.adapter, () => u.selfUpdate)(u.f.orca);
+      await settle();
+      assert.equal(u.checks.length, 0, mode + ': 자동 요청 없음');
+      const early = await u.f.handlers.get('updater.checkUpdate')();
+      assert.equal(u.checks.length, 0, mode + ': 수동 요청도 무시');
+      assert.equal(early.selfUpdate.state, 'unchecked');
+    } finally { deactivate(); }
+  }
+});
+
+test('설정이 아직 해결되지 않은 동안의 수동 요청은 무시되고, 해결된 값이 꺼짐이면 자동 요청이 없다', async () => {
+  const u = updateFixture(false);
+  let resolveRead;
+  u.f.orca.settings.get = key => (key === 'updateCheckEnabled' ? new Promise(resolve => { resolveRead = resolve; }) : Promise.resolve(false));
+  try {
+    const started = createWorker(() => u.f.adapter, () => u.selfUpdate)(u.f.orca);
+    await settle();
+    const early = await u.f.handlers.get('updater.checkUpdate')();
+    assert.equal(u.checks.length, 0, '읽기 대기 중 수동 요청 무시');
+    assert.equal(early.selfUpdate.state, 'unchecked');
+    resolveRead(false);
+    await started; await settle();
+    assert.equal(u.checks.length, 0, '꺼짐으로 해결되면 요청 없음');
+    assert.equal(u.f.handlers.get('updater.snapshot')().selfUpdate.state, 'disabled');
+  } finally { deactivate(); }
+});
+
+test('같은 설정값이 다시 저장돼도 새 버전 확인을 반복하지 않는다', async () => {
+  const u = updateFixture(true);
+  try {
+    await createWorker(() => u.f.adapter, () => u.selfUpdate)(u.f.orca);
+    await settle();
+    assert.equal(u.checks.length, 1);
+    for (let i = 0; i < 3; i++) { await u.f.orca.settings.set('automaticEnabled', false); await settle(); }
+    assert.equal(u.checks.length, 1, '관련 없는 설정 이벤트에는 다시 확인하지 않는다');
+  } finally { deactivate(); }
+});

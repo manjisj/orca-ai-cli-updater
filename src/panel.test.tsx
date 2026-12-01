@@ -220,3 +220,25 @@ test('새 버전 확인 요청이 실패하면 오류를 보이고 화면을 바
   assert.equal(JSON.stringify(view.tree()).includes('PRIVATE-DETAIL'), false)
   assert.ok(view.find({ text: /새 버전 확인 실패/ }))
 })
+
+test('저장소보다 새 버전이거나 설정을 읽는 중이면 그에 맞는 문구를 보이고 버튼을 잠근다', async () => {
+  const cases: Array<[NonNullable<Snapshot['selfUpdate']>, RegExp, boolean]> = [
+    [{ current: '0.3.0', latest: '0.2.6', available: false, checkedAt: 1, state: 'ok' }, /저장소 main\(0\.2\.6\)보다 새 버전입니다/, false],
+    [{ current: '0.2.6', latest: null, available: false, checkedAt: null, state: 'unchecked' }, /설정을 읽는 중/, true],
+    [{ current: '0.2.6', latest: null, available: false, checkedAt: 1, state: 'failed' }, /네트워크 또는 응답 형식/, false]
+  ]
+  for (const [info, pattern, locked] of cases) {
+    const host = mockHost({ requests: { 'updater.snapshot': () => withUpdate(info), 'updater.refresh': () => withUpdate(info), 'updater.run': () => ({ accepted: false, snapshot: withUpdate(info) }) } })
+    view = await mount(panel, { host })
+    assert.ok(view.find({ text: pattern }), String(pattern))
+    assert.equal(view.find({ type: 'Button', text: '업데이트 확인' })?.props.disabled, locked, String(pattern))
+    view.unmount(); view = undefined
+  }
+})
+
+test('새 버전 안내는 설치 방법에 따라 업데이트 방식이 다르다는 점과 자동 설치를 하지 않는다는 점을 함께 알린다', async () => {
+  const found = withUpdate({ current: '0.2.6', latest: '0.3.0', available: true, checkedAt: 1, state: 'ok' })
+  const host = mockHost({ requests: { 'updater.snapshot': () => found, 'updater.refresh': () => found, 'updater.run': () => ({ accepted: false, snapshot: found }) } })
+  view = await mount(panel, { host })
+  for (const part of [/자동으로 설치하지 않습니다/, /저장소 main 기준/, /태그로 설치했다면 최신 태그/, /커밋을 지정했다면 그대로 고정/, /폴더에서 설치했다면 그 폴더를 다시 복사/, /추가 승인 없이 설치/]) assert.ok(view.find({ text: part }), String(part))
+})

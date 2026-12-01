@@ -45,10 +45,12 @@ return async function activate(orca) {
   const applyUpdateCheck = async () => {
     if (!selfUpdate) return;
     const revision = ++updateRevision;
-    let enabled = true;
-    try { enabled = (await orca.settings.get('updateCheckEnabled')) !== false; } catch { enabled = true; }
+    let value;
+    // An unread or unexpected preference keeps the check closed: only a successful read opens it.
+    try { value = await orca.settings.get('updateCheckEnabled'); } catch { return; }
     if (disposed || revision !== updateRevision) return;
-    controller.setUpdateCheckEnabled(enabled);
+    if (value !== undefined && typeof value !== 'boolean') return;
+    controller.setUpdateCheckEnabled(value !== false);
   };
   orca.panels.handle('updater.configure', async input => {
     if (!input || typeof input.automaticEnabled !== 'boolean' || Object.keys(input).some(key => key !== 'automaticEnabled')) throw new Error('자동 실행 설정 형식 오류');

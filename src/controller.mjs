@@ -19,7 +19,8 @@ export function createController({
   let published = null;
   // Plugin self-update CHECK (never installs). Off until the worker has read the setting, so no
   // request can leave before the person's choice is known.
-  let updateTimer = null, updateEnabled = false, updateChecking = false;
+  // updateEnabled stays null until the worker has READ the setting: no request, automatic or manual, before that.
+  let updateTimer = null, updateEnabled = null, updateChecking = false, updateAbort = null;
   if (selfUpdate) view.selfUpdate = { current: selfUpdate.current, latest: null, available: false, checkedAt: null, state: 'unchecked' };
 
   const snapshot = () => copy(view);
@@ -190,17 +191,25 @@ export function createController({
     updateTimer = setTimer(() => { updateTimer = null; void checkSelfUpdate(false); }, UPDATE_INTERVAL);
     updateTimer?.unref?.();
   }
-  // Automatic checks need the setting on; the button is an explicit request and always runs.
+  // Nothing is requested until the setting has been read (updateEnabled !== null). Automatic checks
+  // need the setting on; the button is an explicit request and works with it off.
   async function checkSelfUpdate(manual) {
-    if (!selfUpdate || !active || updateChecking || (!manual && !updateEnabled)) return snapshot();
+    if (!selfUpdate || !active || updateChecking || updateEnabled === null || (!manual && !updateEnabled)) return snapshot();
     updateChecking = true;
     const epoch = generation;
+    const abort = new AbortController();
+    updateAbort = abort;
     selfState({ state: 'checking' });
     publish();
     let result = null;
-    try { result = await selfUpdate.check(); } catch { result = null; }
+    try { result = await selfUpdate.check({ signal: abort.signal }); } catch { result = null; }
     updateChecking = false;
-    if (!active || generation !== epoch) return snapshot();
+    if (updateAbort === abort) updateAbort = null;
+    if (!active || generation !== epoch) {
+      // Stopped or restarted while the request was in flight: drop the result and do not stay "checking".
+      if (view.selfUpdate.state === 'checking') selfState({ state: 'unchecked' });
+      return snapshot();
+    }
     if (!manual && !updateEnabled) { selfState({ state: 'disabled', available: false }); publish(); return snapshot(); }
     const ok = result?.state === 'ok' && typeof result.latest === 'string';
     selfState({ latest: ok ? result.latest : null, available: ok && result.available === true, checkedAt: now(), state: ok ? 'ok' : 'failed' });
@@ -208,10 +217,11 @@ export function createController({
     publish();
     return snapshot();
   }
+  // Applying the value that is already in effect does nothing: no new request, no timer reset.
   function setUpdateCheckEnabled(enabled) {
-    if (!selfUpdate) return snapshot();
-    updateEnabled = enabled === true;
-    if (!updateEnabled) {
+    if (!selfUpdate || typeof enabled !== 'boolean' || updateEnabled === enabled) return snapshot();
+    updateEnabled = enabled;
+    if (!enabled) {
       clearUpdateTimer();
       selfState({ state: 'disabled', available: false });
       if (active) publish();
@@ -226,6 +236,13 @@ export function createController({
       active = true;
       ++generation;
     }
+    if (selfUpdate) {
+      // A restart (stop, then start) re-arms the check; a request cut off by stop() is not resumed.
+      updateChecking = false;
+      if (view.selfUpdate.state === 'checking') selfState({ state: 'unchecked' });
+      if (updateEnabled === true) void checkSelfUpdate(false);
+      else if (updateEnabled === false) selfState({ state: 'disabled', available: false });
+    }
     return refresh();
   }
   function stop() {
@@ -235,6 +252,8 @@ export function createController({
     ++readVersion;
     cancelTimer();
     clearUpdateTimer();
+    updateAbort?.abort();
+    updateAbort = null;
   }
 
   return { snapshot, refresh, startManual: () => beginRun(true), startAutomatic, stopAutomatic, start, stop, checkSelfUpdate: () => checkSelfUpdate(true), setUpdateCheckEnabled };

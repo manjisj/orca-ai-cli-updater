@@ -12,7 +12,7 @@ export const SELF_UPDATE = Object.freeze({
 });
 
 const MAX_BYTES = 64 * 1024;
-const VERSION = /^(\d{1,4})\.(\d{1,4})\.(\d{1,4})$/;
+const VERSION = /^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})$/;
 const FAILED = Object.freeze({ state: 'failed', latest: null, available: false });
 
 export function parseRemoteVersion(text) {
@@ -37,6 +37,9 @@ export function isNewer(latest, current) {
 async function readLimited(response) {
   const reader = response.body?.getReader?.();
   if (!reader) {
+    // No stream to bound: only accept a body whose declared length is known and within the limit.
+    const declared = Number(response.headers?.get?.('content-length'));
+    if (!Number.isFinite(declared) || declared <= 0 || declared > MAX_BYTES) throw new Error('unbounded body');
     const text = await response.text();
     if (text.length > MAX_BYTES) throw new Error('too large');
     return text;
@@ -53,12 +56,13 @@ async function readLimited(response) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-export async function checkSelfUpdate({ current, fetchImpl = globalThis.fetch, timeoutMs = 8000, url = SELF_UPDATE.url } = {}) {
+export async function checkSelfUpdate({ current, fetchImpl = globalThis.fetch, timeoutMs = 8000, url = SELF_UPDATE.url, signal } = {}) {
   if (typeof fetchImpl !== 'function' || !VERSION.test(current ?? '')) return { ...FAILED };
   try {
     const response = await fetchImpl(url, {
       redirect: 'error', credentials: 'omit', cache: 'no-store',
-      signal: AbortSignal.timeout(timeoutMs), headers: { accept: 'application/json' }
+      signal: signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+      headers: { accept: 'application/json' }
     });
     if (!response?.ok) throw new Error('status');
     if (Number(response.headers?.get?.('content-length') ?? 0) > MAX_BYTES) throw new Error('too large');
@@ -74,6 +78,6 @@ export function createSelfUpdate({ fetchImpl, manifestUrl = new URL('../orca-plu
     const manifest = JSON.parse(fs.readFileSync(fileURLToPath(manifestUrl), 'utf8'));
     if (manifest?.id !== SELF_UPDATE.id || !VERSION.test(manifest.version ?? '')) return null;
     const current = manifest.version;
-    return { current, check: () => checkSelfUpdate({ current, fetchImpl }) };
+    return { current, check: ({ signal } = {}) => checkSelfUpdate({ current, fetchImpl, signal }) };
   } catch { return null; }
 }
