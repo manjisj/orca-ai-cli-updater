@@ -12,7 +12,8 @@ const scenario = (snapshot: Snapshot) => ({ requests: {
   'updater.snapshot': () => snapshot,
   'updater.refresh': () => snapshot,
   'updater.run': () => ({ accepted: false, snapshot }),
-  'updater.configure': () => snapshot
+  'updater.configure': () => snapshot,
+  'updater.checkUpdate': () => snapshot
 } })
 
 export default defineCheck({ empty: scenario({ ...base, message: '첫 검사를 기다리고 있습니다.' }), success: scenario(success), failure: scenario(failure), busy: scenario(busy) })

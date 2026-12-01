@@ -93,7 +93,7 @@ export async function locked(root, fn) {
   fs.writeFileSync(fd, JSON.stringify(owner));
   fs.closeSync(fd);
   let retain = false;
-  const context = { quarantine() { retain = true; }, recordChild(pid) {
+  const context = { root, quarantine() { retain = true; }, recordChild(pid) {
     owner.childPid = pid;
     try {
       // Keep child ownership in the lock itself as well as the diagnostic file.

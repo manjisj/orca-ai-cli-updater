@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PROVIDERS, assertPlainPath, childEnvironment, isWithin, samePath, parseVersion, runProcess, signerOrganization } from './core.mjs';
+import { randomBytes } from 'node:crypto';
+import { PROVIDERS, assertPlainPath, atomicJson, childEnvironment, isWithin, readJson, samePath, parseVersion, runProcess, signerOrganization } from './core.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const HOME = process.env.USERPROFILE;
@@ -127,24 +128,93 @@ function findNode(roots) {
   throw new Error('Node.js를 찾지 못함');
 }
 
-// npm moves the old package to a hidden sibling `.<name>-<8 chars>` and tries to delete it;
-// a running executable blocks that, so it stays behind. Best effort only: anything still in
-// use fails to delete and is kept, and nothing outside those exact sibling names is touched.
-export function cleanupNpmTrash(provider) {
+// npm renames the old package folder to a hidden sibling `.<name>-<8 chars>` and tries to delete
+// it. A running executable blocks that, so the copy stays behind (up to several GB). A name alone
+// cannot prove that a folder belongs to npm, so ownership is established by OBSERVATION: the folder
+// list of the package's parent is taken before the npm run, and after a clean exit only directories
+// that are NEW and have npm's exact name shape are claimed. A claimed folder is renamed to the
+// marker `.acu-back-<name>-<8 chars>` and written to a journal. Only claimed folders are ever
+// deleted; anything uncertain is left in place and retried on the next run.
+const BACKUP_JOURNAL = 'npm-backups.json';
+const BACKUP_MARK = '.acu-back-';
+
+function backupNames(provider) {
+  const base = path.basename(provider.packageDir);
+  const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return {
+    base,
+    parent: path.dirname(provider.packageDir),
+    npm: new RegExp(`^\\.${escaped}-[A-Za-z0-9]{8}$`),
+    owned: new RegExp(`^\\.acu-back-${escaped}-[a-z0-9]{8}$`)
+  };
+}
+
+// Direct child directories only; symbolic links and junctions are never listed as directories.
+function childDirs(parent) {
+  return fs.readdirSync(parent, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink()).map(entry => entry.name);
+}
+
+function readJournal(root) {
+  if (!root) return [];
+  try {
+    const value = readJson(path.join(root, BACKUP_JOURNAL), null);
+    return Array.isArray(value?.entries) ? value.entries.filter(entry => typeof entry === 'string' && path.isAbsolute(entry)) : [];
+  } catch { return []; }
+}
+
+function writeJournal(root, entries) {
+  if (!root) return;
+  try { atomicJson(path.join(root, BACKUP_JOURNAL), { schemaVersion: 1, entries: [...new Set(entries)] }); } catch { /* A lost journal only leaves folders in place. */ }
+}
+
+// Folder names of the package's parent, taken right before the npm run. null = unknown.
+export function snapshotBackupParent(provider) {
+  try {
+    if (provider.manager !== 'npm' || !provider.packageDir) return null;
+    return new Set(childDirs(backupNames(provider).parent));
+  } catch { return null; }
+}
+
+// After a clean npm exit: claim the directories that appeared during the run and look like npm's backup.
+export function claimNpmBackups(provider, before, root, rename = fs.renameSync) {
+  const result = { claimed: 0, renamed: 0 };
+  try {
+    if (!(before instanceof Set) || provider.manager !== 'npm' || !provider.packageDir) return result;
+    const { base, parent, npm } = backupNames(provider);
+    const added = [];
+    for (const name of childDirs(parent)) {
+      if (before.has(name) || !npm.test(name)) continue;
+      const original = path.join(parent, name);
+      if (!isWithin(original, parent) || samePath(original, provider.packageDir)) continue;
+      const marked = path.join(parent, `${BACKUP_MARK}${base}-${randomBytes(4).toString('hex')}`);
+      try { rename(original, marked); added.push(marked); result.renamed++; }
+      catch { added.push(original); /* Keep npm's name; the journal still owns it. */ }
+      result.claimed++;
+    }
+    if (added.length) writeJournal(root, [...readJournal(root), ...added]);
+  } catch { /* Claiming never changes the update result. */ }
+  return result;
+}
+
+// Delete only what this plugin has claimed: journal entries, plus folders that carry our marker.
+// Whatever cannot be deleted (in use, protected) stays in the journal and is retried next run.
+export function sweepNpmBackups(provider, root, remove = fs.rmSync) {
   const result = { removed: 0, kept: 0 };
   try {
     if (provider.manager !== 'npm' || !provider.packageDir) return result;
-    const parent = path.dirname(provider.packageDir);
-    const name = path.basename(provider.packageDir).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const pattern = new RegExp(`^\\.${name}-[A-Za-z0-9_-]{6,12}$`);
-    assertPlainPath(parent);
-    for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.isSymbolicLink() || !pattern.test(entry.name)) continue;
-      const target = path.join(parent, entry.name);
-      if (!isWithin(target, parent) || samePath(target, provider.packageDir)) continue;
-      try { fs.rmSync(target, { recursive: true, force: true }); } catch { /* In use or protected: keep. */ }
-      if (fs.existsSync(target)) result.kept++; else result.removed++;
+    const { parent, npm, owned } = backupNames(provider);
+    const journal = readJournal(root);
+    const keep = journal.filter(entry => !samePath(path.dirname(entry), parent));
+    const targets = new Set(journal.filter(entry => samePath(path.dirname(entry), parent) && (npm.test(path.basename(entry)) || owned.test(path.basename(entry)))));
+    try { for (const name of childDirs(parent)) if (owned.test(name)) targets.add(path.join(parent, name)); } catch { /* Parent unreadable: nothing to sweep. */ }
+    for (const target of targets) {
+      let stat;
+      try { stat = fs.lstatSync(target); } catch { continue; }
+      if (!stat.isDirectory() || stat.isSymbolicLink() || !isWithin(target, parent) || samePath(target, provider.packageDir)) continue;
+      try { remove(target, { recursive: true, force: true }); } catch { /* In use or protected: keep and retry. */ }
+      if (fs.existsSync(target)) { result.kept++; keep.push(target); } else result.removed++;
     }
+    writeJournal(root, keep);
   } catch { /* Cleanup never changes the update result. */ }
   return result;
 }

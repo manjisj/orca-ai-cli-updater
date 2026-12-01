@@ -4,13 +4,13 @@
   "files": [
     {
       "path": "runtime/core.mjs",
-      "bytes": 32835,
-      "sha256": "072ef84bcf079e176bdf975c06d0796f5d893ee7498139f3efdc6e8a6f8a00b0"
+      "bytes": 32841,
+      "sha256": "cedb8af3fde0c3f46c651b82e509b3a00f9746beb74bb27312f7474bb7a0e899"
     },
     {
       "path": "runtime/inventory.mjs",
-      "bytes": 17086,
-      "sha256": "c6810dc8313724764d923d75a1f36bfa52ae183c2923bba6f21dc1fb0c266085"
+      "bytes": 20662,
+      "sha256": "31ea6a6ce6979df8d40397f6c4069ee481cfe5c7719ff37a87955e2c1dd761b6"
     },
     {
       "path": "runtime/platform.ps1",
@@ -29,8 +29,8 @@
     },
     {
       "path": "runtime/native-batch.mjs",
-      "bytes": 1166,
-      "sha256": "e68569fa790ae18c8524dca29b010470d91b9d805695d47d833bb146757c162f"
+      "bytes": 1761,
+      "sha256": "4de4c26ae1777e1a110a2a956fae3fc2766534d945e44a816d3ceb5309475d85"
     }
   ]
 }

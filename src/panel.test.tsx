@@ -162,3 +162,61 @@ test('자동 업데이트 설정 요청이 실패하면 오류를 보이고 표�
   assert.equal(JSON.stringify(view.tree()).includes('PRIVATE-DETAIL'), false)
   assert.ok(view.find({ type: 'Button', text: '자동 실행 켜짐' }))
 })
+
+const withUpdate = (selfUpdate: NonNullable<Snapshot['selfUpdate']>): Snapshot => ({ ...empty(), selfUpdate })
+
+test('새 버전이 있으면 안내와 확인 버튼을 보이고, 버튼은 확인 요청 한 번만 전달한다', async () => {
+  let checks = 0
+  const found = withUpdate({ current: '0.2.6', latest: '0.3.0', available: true, checkedAt: 1, state: 'ok' })
+  const host = mockHost({ requests: {
+    'updater.snapshot': () => found,
+    'updater.refresh': () => found,
+    'updater.run': () => ({ accepted: false, snapshot: found }),
+    'updater.checkUpdate': () => { checks++; return withUpdate({ current: '0.2.6', latest: '0.3.1', available: true, checkedAt: 2, state: 'ok' }) }
+  } })
+  view = await mount(panel, { host })
+  assert.ok(view.find({ text: /플러그인 0\.2\.6 · 새 버전 0\.3\.0/ }))
+  const callout = view.find({ type: 'Callout' })
+  assert.equal(callout?.props.title, '플러그인 새 버전')
+  assert.ok(view.find({ text: /자동으로 설치하지 않습니다/ }))
+  await view.press({ text: '업데이트 확인' })
+  assert.equal(checks, 1)
+  assert.ok(view.find({ text: /새 버전 0\.3\.1/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('최신·실패·꺼짐 상태는 안내 없이 한 줄 상태만 보이고, 지원하지 않는 워커에는 버튼이 없다', async () => {
+  const states: Array<[NonNullable<Snapshot['selfUpdate']>, RegExp]> = [
+    [{ current: '0.2.6', latest: '0.2.6', available: false, checkedAt: 1, state: 'ok' }, /최신 버전입니다/],
+    [{ current: '0.2.6', latest: null, available: false, checkedAt: 1, state: 'failed' }, /새 버전 확인 실패/],
+    [{ current: '0.2.6', latest: null, available: false, checkedAt: null, state: 'disabled' }, /새 버전 확인 꺼짐/],
+    [{ current: '0.2.6', latest: null, available: false, checkedAt: null, state: 'checking' }, /새 버전 확인 중/]
+  ]
+  for (const [info, pattern] of states) {
+    const host = mockHost({ requests: { 'updater.snapshot': () => withUpdate(info), 'updater.refresh': () => withUpdate(info), 'updater.run': () => ({ accepted: false, snapshot: withUpdate(info) }) } })
+    view = await mount(panel, { host })
+    assert.ok(view.find({ text: pattern }), String(pattern))
+    assert.equal(view.find({ type: 'Callout', title: '플러그인 새 버전' }), null)
+    if (info.state === 'checking') assert.equal(view.find({ type: 'Button', text: '업데이트 확인' })?.props.disabled, true)
+    view.unmount(); view = undefined
+  }
+  const host = mockHost({ requests: { 'updater.snapshot': () => empty(), 'updater.refresh': () => empty(), 'updater.run': () => ({ accepted: false, snapshot: empty() }) } })
+  view = await mount(panel, { host })
+  assert.equal(view.find({ type: 'Button', text: '업데이트 확인' }), null)
+  assert.equal(view.find({ text: /플러그인 0\./ }), null)
+})
+
+test('새 버전 확인 요청이 실패하면 오류를 보이고 화면을 바꾸지 않는다', async () => {
+  const info = withUpdate({ current: '0.2.6', latest: null, available: false, checkedAt: 1, state: 'failed' })
+  const host = mockHost({ requests: {
+    'updater.snapshot': () => info, 'updater.refresh': () => info, 'updater.run': () => ({ accepted: false, snapshot: info }),
+    'updater.checkUpdate': () => { throw new Error('PRIVATE-DETAIL') }
+  } })
+  view = await mount(panel, { host })
+  await view.press({ text: '업데이트 확인' })
+  assert.ok(view.find({ text: /새 버전 확인 요청을 전달하지 못했습니다/ }))
+  assert.equal(JSON.stringify(view.tree()).includes('PRIVATE-DETAIL'), false)
+  assert.ok(view.find({ text: /새 버전 확인 실패/ }))
+})

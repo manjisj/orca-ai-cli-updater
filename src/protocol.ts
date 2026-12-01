@@ -20,12 +20,21 @@ export type DailyResult = {
   logPath?: string | null
 }
 
+export type SelfUpdate = {
+  current: string
+  latest: string | null
+  available: boolean
+  checkedAt: number | null
+  state: 'unchecked' | 'checking' | 'ok' | 'failed' | 'disabled'
+}
+
 export type Snapshot = {
   busy: boolean
   automaticEnabled: boolean
   message: string
   days: DailyResult[]
   nextCheckAt: number | null
+  selfUpdate?: SelfUpdate
 }
 
 declare module 'orca' {
@@ -34,6 +43,7 @@ declare module 'orca' {
     'updater.run': { output: { accepted: boolean; snapshot: Snapshot } }
     'updater.refresh': { output: Snapshot }
     'updater.configure': { input: { automaticEnabled: boolean }; output: Snapshot }
+    'updater.checkUpdate': { output: Snapshot }
   }
   interface PluginPanelEvents {
     'updater.changed': Snapshot

@@ -1,6 +1,6 @@
 # AI CLI Updater for Orca
 
-**English summary.** An Orca plugin for Windows that updates your installed **Codex** and **Claude Code** CLIs once a day by running their own official `update` commands. It starts no model session, shows a per-day result panel (before/after version, status, reason), and also offers a manual "run now". Automatic updating is **off by default**. It is an unofficial, personal-use tool and is not affiliated with OpenAI, Anthropic, or Orca. Requirements: Windows x64, Orca 1.4.248 or newer, natively installed CLIs, or (since 0.2.5) a single global npm install of the CLI. For npm installs, npm downloads the package and may run its install scripts with your account's permissions; the plugin does not verify package signatures. **The plugin UI and this documentation are mostly in Korean.** It runs with your Windows account's permissions (`trusted-worker`), so read the code before approving it.
+**English summary.** An Orca plugin for Windows that updates your installed **Codex** and **Claude Code** CLIs once a day by running their own official `update` commands. It starts no model session, shows a per-day result panel (before/after version, status, reason), and also offers a manual "run now". Automatic updating is **off by default**. It is an unofficial, personal-use tool and is not affiliated with OpenAI, Anthropic, or Orca. Requirements: Windows x64, Orca 1.4.248 or newer, natively installed CLIs, or (since 0.2.5) a single global npm install of the CLI. For npm installs, npm downloads the package and may run its install scripts with your account's permissions; the plugin does not verify package signatures. Since 0.2.7 the plugin also checks once a day whether a newer version of itself exists (one small GET of `orca-plugin.json` from its public GitHub repository; it never installs anything and can be turned off in the plugin settings). **The plugin UI and this documentation are mostly in Korean.** It runs with your Windows account's permissions (`trusted-worker`), so read the code before approving it.
 
 ---
 
@@ -12,6 +12,7 @@ Orca 안에서 설치된 Codex·Claude Code CLI를 **하루 한 번** 공식 `up
 
 - 네이티브로 설치된 Codex와 Claude Code는 각각의 공식 자기 업데이트 명령(`<cli> update`)으로 업데이트합니다.
 - npm 전역 설치(`@openai/codex`, `@anthropic-ai/claude-code`)는 서명이 확인된 Node.js의 npm으로 같은 위치에 `@latest`를 설치해 업데이트합니다(0.2.5부터).
+- 하루 한 번 이 플러그인의 **새 버전이 있는지 확인**해서 패널에 알려 줍니다(0.2.7부터, 아래 「플러그인 새 버전 확인」). 설치는 하지 않습니다.
 - 패널에 날짜마다 최신 결과 한 건과 CLI별 업데이트 전후 버전·판정(`업데이트됨` / `변경 없음` / `건너뜀` / `실패`)·이유를 표시합니다.
 - **지금 실행**(수동)과 **새로고침**(저장된 결과만 다시 읽기, 업데이트 안 함), **자동 실행 켜짐/꺼짐** 토글 버튼을 패널에서 제공합니다.
 - 설정 **하루 한 번 자동 업데이트**(패널의 자동 실행 토글과 같은 설정)는 **기본값이 꺼짐**입니다. 켜면 Orca가 실행 중인 동안 하루 한 번 처리하고, 실패한 날도 자동으로 반복하지 않습니다.
@@ -33,7 +34,7 @@ Orca 안에서 설치된 Codex·Claude Code CLI를 **하루 한 번** 공식 `up
 - 또는 npm 전역 설치(0.2.5부터). 아래 조건을 모두 만족할 때만 업데이트합니다.
   - 해당 패키지가 npm 전역 폴더(`%APPDATA%\npm\node_modules`) 아래에 정확히 하나 있고, 실행 래퍼(`codex`·`codex.cmd`·`codex.ps1` 또는 `claude`…)가 모두 그 npm 폴더 안에만 있습니다. 네이티브 설치와 npm 설치가 함께 있거나 다른 폴더에 래퍼가 더 있으면 건너뜁니다.
   - PATH에서 찾은 `node.exe`의 서명이 유효하고 서명자가 OpenJS Foundation이며, 같은 폴더의 `node_modules\npm\bin\npm-cli.js`가 있어야 합니다.
-  - 해당 CLI가 실행 중이어도 업데이트합니다. npm이 패키지 폴더 이름을 바꿔 교체하므로 실행 중인 세션은 그대로 돌고, 재시작해야 새 버전을 씁니다(임시 폴더의 더미 패키지와 npm 10.9.3으로 확인한 동작이며 실제 Codex·Claude Code 패키지로 교체해 본 것은 아닙니다). 옛 폴더는 같은 위치의 숨김 폴더 `.<패키지명>-<8글자>`로 남을 수 있고, 지울 수 있는 것만 업데이트 전후에 정리합니다.
+  - 해당 CLI가 실행 중이어도 업데이트합니다. npm이 패키지 폴더 이름을 바꿔 교체하므로 실행 중인 세션은 그대로 돌고, 재시작해야 새 버전을 씁니다(임시 폴더의 더미 패키지와 npm 10.9.3으로 확인한 동작이며 실제 Codex·Claude Code 패키지로 교체해 본 것은 아닙니다). 실행 중이라 npm이 지우지 못한 옛 폴더는 같은 위치의 숨김 폴더 `.<패키지명>-<8글자>`로 남습니다(수 GB일 수 있음). 이번 업데이트 중에 **새로 생긴 것만** 플러그인이 `.acu-back-<패키지명>-<8글자>`로 이름을 바꿔 표시하고 장부(`npm-backups.json`)에 올린 뒤 그 폴더만 지웁니다. 실행 중이라 못 지우면 장부에 남겨 다음 업데이트 때 다시 지웁니다. 이전부터 있던 비슷한 이름의 폴더는 소유를 증명할 수 없어 건드리지 않습니다(직접 지우세요).
 - 설치되지 않은 CLI는 건너뜁니다. 앱 번들 안의 바이너리나 지원하지 않는 방식(pnpm·Yarn·Bun 등)의 설치는 업데이트하지 않습니다.
 
 ## 설치
@@ -50,6 +51,14 @@ orca plugin install <이 폴더의 절대 경로>
 
 설치 뒤 Orca의 플러그인 설정에서 **하루 한 번 자동 업데이트**를 켜면 자동 실행됩니다(기본은 꺼짐). 하루 한 번, 그날 Orca를 시작했거나 오전 8시가 지난 뒤에 처리합니다. 켜지 않아도 패널의 **지금 실행**으로 수동 업데이트할 수 있습니다.
 
+### 플러그인 새 버전 확인 (0.2.7부터)
+
+- 하루 한 번(그리고 패널의 **업데이트 확인** 버튼을 누를 때) 이 저장소 `main`의 `orca-plugin.json` 한 파일(`raw.githubusercontent.com`)을 가져와 `id`와 `version`만 읽습니다. 응답은 크기·형식을 엄격히 검사하고 리디렉션은 거부하며, 설치 정보·토큰·로컬 데이터는 보내지 않습니다. GitHub는 요청한 IP 주소와 시각을 볼 수 있습니다.
+- 새 버전이 있으면 패널에 알려 주기만 합니다. **자동으로 설치하지 않습니다.** 업데이트는 직접 `orca plugin update <플러그인 키>`를 실행하세요(키는 `orca plugin list`로 확인).
+- Orca는 권한이 늘지 않는 업데이트를 **추가 승인 없이** 설치합니다. 저장소의 새 코드는 이 플러그인과 같은 계정 권한으로 실행되므로, 업데이트 전에 저장소의 변경 내용을 확인하세요. 특정 버전에 머물고 싶다면 태그나 커밋을 지정해 설치하세요.
+- 플러그인 설정 **플러그인 새 버전 확인**을 끄면 자동 확인을 하지 않습니다(버튼은 직접 누른 요청이라 계속 동작합니다). 설정을 읽기 전에는 요청을 보내지 않습니다.
+- 비공개 포크나 다른 저장소에서 설치했다면 확인 대상은 이 공개 저장소로 고정돼 있어 해당 버전과 맞지 않을 수 있습니다.
+
 ### 제거
 
 ```powershell
@@ -64,7 +73,7 @@ orca plugin uninstall <플러그인 키>
 - `trusted-worker`는 **내 Windows 계정 권한**으로 별도 Node.js 프로세스를 실행합니다. 코드를 읽어 보고 신뢰할 때만 설치하세요. 코드는 `runtime/`(실행기)와 `src/`(워커·패널)뿐이며 모두 이 저장소에 있습니다.
 - 실행하는 외부 프로그램은 다음과 같습니다. 인수는 고정 배열로 전달하고 셸을 거치지 않습니다. 업데이트마다 180초·출력 64KiB 제한이 있습니다.
   - 서명이 확인된 Codex·Claude Code의 `update`와 `--version`
-  - npm 전역 설치인 경우: 서명이 확인된 `node.exe`로 npm 진입점(`npm-cli.js`)을 실행하는 `install -g --prefix <해당 npm 폴더> <패키지>@latest`(업데이트마다 420초 제한). npm은 레지스트리에서 패키지를 내려받습니다. 이 플러그인 코드 자체는 네트워크 통신을 하지 않습니다.
+  - npm 전역 설치인 경우: 서명이 확인된 `node.exe`로 npm 진입점(`npm-cli.js`)을 실행하는 `install -g --prefix <해당 npm 폴더> <패키지>@latest`(업데이트마다 420초 제한). npm은 레지스트리에서 패키지를 내려받습니다. 이 플러그인 코드 자체는 아래 「플러그인 새 버전 확인」의 요청 하나 외에는 네트워크 통신을 하지 않습니다(업데이트 프로세스인 네이티브 CLI와 npm은 네트워크를 씁니다).
     - **npm 설치 스크립트(`postinstall` 등)가 내 계정 권한으로 실행될 수 있습니다.** 일부 패키지가 설치 스크립트를 필요로 해서 `--ignore-scripts`를 쓰지 않습니다.
     - **네이티브 설치와 달리 npm 패키지 자체의 서명·무결성은 이 플러그인이 검증하지 않습니다.** npm 레지스트리와 내 `.npmrc` 설정을 신뢰하는 구조이고, 판정은 종료 코드와 `package.json` 버전으로만 합니다.
     - 업데이트 대상 패키지는 이름이 고정된 `@openai/codex`, `@anthropic-ai/claude-code` 두 개뿐이고, 설치 위치는 `--prefix`로 현재 설치 폴더에 고정됩니다.
@@ -76,7 +85,7 @@ orca plugin uninstall <플러그인 키>
 
 ## 알려진 한계
 
-- npm 설치는 완료 문구를 비교하지 않고 종료 코드 0과 디스크에서 다시 읽은 `package.json` 버전(하락·빌드 변경은 실패)으로 판정합니다. 프록시 환경 변수는 전달하지 않으므로 프록시가 필요한 환경에서는 실패할 수 있습니다. 실행 중인 세션이 쓰던 옛 폴더는 그 세션이 끝나야 지워지므로 오래 도는 세션이 있으면 큰 백업 폴더가 한동안 남을 수 있습니다.
+- npm 설치는 완료 문구를 비교하지 않고 종료 코드 0과 디스크에서 다시 읽은 `package.json` 버전(하락·빌드 변경은 실패)으로 판정합니다. 프록시 환경 변수는 전달하지 않으므로 프록시가 필요한 환경에서는 실패할 수 있습니다. 실행 중인 세션이 쓰던 옛 폴더는 그 세션이 끝나야 지워지므로 오래 도는 세션이 있으면 큰 백업 폴더가 한동안 남지만, 다음 업데이트 때 다시 지우려고 시도합니다.
 - 네이티브 설치는 공급자 CLI의 업데이트 출력 문구를 **엄격하게** 해석합니다. 공급자가 문구를 바꾸면 실제로는 성공해도 `실패`로 표시될 수 있습니다. (예: Claude Code 2.1.326에서 진행 줄 끝이 `...`에서 `…`로 바뀌어 한 번 수정했습니다.) 이런 경우 이슈로 알려 주세요.
 - 확인한 버전은 Codex 0.167.0, Claude Code 2.1.327(2026년 11월)입니다. 다른 버전은 확인하지 않았습니다.
 - 패널 시험은 모의 응답으로 합니다. 실제 업데이트를 실행하는 자동 시험은 없습니다.
@@ -84,9 +93,10 @@ orca plugin uninstall <플러그인 키>
 - 시간 초과나 비정상 종료가 업데이트 도중에 나면 `updater.lock`이나 미완료 시도가 남아 이후 자동·수동 실행이 건너뛰어질 수 있습니다. 아직 패널에 복구 기능이 없습니다. 이때는 `codex`/`claude` 업데이트가 실제로 돌고 있지 않은지 확인한 뒤, Orca를 종료하고 `%LOCALAPPDATA%\OrcaPersonalTools\AiCliUpdater\` 폴더를 삭제하면 처음 상태로 돌아갑니다(기록도 지워집니다). 계속되면 이슈로 알려 주세요.
 - 설치·서명·경로·버전 확인이 하나라도 실패하면 이유가 한 문장으로만 표시되어 원인(경로, 서명, 안티바이러스 등)을 가려내기 어렵습니다.
 - 화면 문구와 날짜 형식은 한국어(`ko-KR`)로 고정돼 있습니다.
+- 새 버전 확인은 알림만 하며, 확인한 버전이 안전한지는 판단하지 않습니다. 확인 대상 저장소와 `main` 브랜치의 변경은 신뢰해야 합니다.
 - npm 설치 지원(0.2.5 이후)에는 독립 검수에서 지적된 **미해결 사항**이 있습니다.
   - Node.js·npm 번들을 신뢰하는 근거는 설치 위치와 Node.js 서명뿐이며, npm 코드 자체의 무결성은 확인하지 않습니다.
-  - 옛 백업 폴더 정리는 이름 규칙(`.` + 패키지명 + `-` + 영숫자 6-12자)만으로 폴더를 지웁니다. 같은 위치에 비슷한 이름의 폴더를 직접 두지 마세요.
+  - 백업 폴더 정리는 이번 npm 실행 중에 새로 생긴 npm 형태의 폴더만 대상으로 하지만, 같은 시각에 같은 패키지를 사용자가 직접 `npm i -g` 하면 그 백업도 함께 인식할 수 있습니다.
   - 실행 중인 CLI도 업데이트하며, 실행 중 감지는 `codex.exe`·`claude.exe` 이름의 프로세스만 대상입니다. 업데이트 중에 새로 시작한 세션은 막지 못합니다.
   - npm 설정에 따라 설치 없이 종료 코드 0이 나올 수 있고, 버전 하락은 적용된 뒤에야 `실패`로 표시됩니다.
   - 이런 점이 걱정되면 네이티브 설치를 쓰거나 자동 실행을 켜지 마세요.

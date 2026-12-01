@@ -124,3 +124,56 @@ test('기본 폴더를 기다리는 동안 워커가 종료되면 늦은 초기�
   assert.equal(f.calls.length,0);
   assert.equal(f.runs,0);
 });
+
+function updateFixture(initial = true) {
+  const f = fixture();
+  const checks = [];
+  let enabled = initial;
+  const baseGet = f.orca.settings.get;
+  f.orca.settings.get = async key => (key === 'updateCheckEnabled' ? enabled : baseGet(key));
+  const selfUpdate = { current: '0.2.6', check: async () => { checks.push(1); return { state: 'ok', latest: '0.3.0', available: true }; } };
+  return { f, checks, selfUpdate, setEnabled(value) { enabled = value; } };
+}
+
+test('새 버전 확인은 설정이 켜져 있을 때만 시작하고 패널 요청으로 즉시 확인할 수 있다', async () => {
+  const u = updateFixture(true);
+  try {
+    await createWorker(() => u.f.adapter, () => u.selfUpdate)(u.f.orca);
+    await settle();
+    assert.equal(u.checks.length, 1);
+    assert.equal(u.f.handlers.get('updater.snapshot')().selfUpdate.available, true);
+    assert.ok(u.f.handlers.has('updater.checkUpdate'));
+    const answer = await u.f.handlers.get('updater.checkUpdate')({ url: 'UNTRUSTED' });
+    assert.equal(u.checks.length, 2);
+    assert.equal(answer.selfUpdate.latest, '0.3.0');
+  } finally { deactivate(); }
+});
+
+test('새 버전 확인 설정이 꺼져 있으면 시작할 때 요청하지 않고, 설정을 바꾸면 따른다', async () => {
+  const u = updateFixture(false);
+  try {
+    await createWorker(() => u.f.adapter, () => u.selfUpdate)(u.f.orca);
+    await settle();
+    assert.equal(u.checks.length, 0);
+    assert.equal(u.f.handlers.get('updater.snapshot')().selfUpdate.state, 'disabled');
+    u.setEnabled(true);
+    await u.f.orca.settings.set('automaticEnabled', false);
+    await settle();
+    assert.equal(u.checks.length, 1, '설정이 켜지면 확인한다');
+    u.setEnabled(false);
+    await u.f.orca.settings.set('automaticEnabled', false);
+    await settle();
+    assert.equal(u.f.handlers.get('updater.snapshot')().selfUpdate.state, 'disabled');
+  } finally { deactivate(); }
+});
+
+test('자기 업데이트 의존성이 없으면 새 버전 확인 처리기는 있어도 설정을 읽거나 요청하지 않는다', async () => {
+  const f = fixture();
+  try {
+    await createWorker(() => f.adapter)(f.orca);
+    await settle();
+    assert.equal(f.handlers.get('updater.snapshot')().selfUpdate, undefined);
+    const answer = await f.handlers.get('updater.checkUpdate')();
+    assert.equal(answer.selfUpdate, undefined);
+  } finally { deactivate(); }
+});

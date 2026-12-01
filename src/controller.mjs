@@ -5,7 +5,7 @@ const copy = value => structuredClone(value);
 
 export function createController({
   preview, history, run, onChange = () => {},
-  setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now
+  setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, selfUpdate = null
 }) {
   if ([preview, history, run, onChange, setTimer, clearTimer, now].some(value => typeof value !== 'function')) {
     throw new Error('업데이트 제어기의 처리기 형식 오류');
@@ -17,6 +17,10 @@ export function createController({
     days: [], nextCheckAt: null
   };
   let published = null;
+  // Plugin self-update CHECK (never installs). Off until the worker has read the setting, so no
+  // request can leave before the person's choice is known.
+  let updateTimer = null, updateEnabled = false, updateChecking = false;
+  if (selfUpdate) view.selfUpdate = { current: selfUpdate.current, latest: null, available: false, checkedAt: null, state: 'unchecked' };
 
   const snapshot = () => copy(view);
   const publish = () => {
@@ -174,6 +178,49 @@ export function createController({
     if (active) publish();
     return snapshot();
   }
+  const UPDATE_INTERVAL = 24 * 60 * 60 * 1000;
+  const selfState = patch => { view.selfUpdate = { ...view.selfUpdate, ...patch }; };
+  const clearUpdateTimer = () => {
+    if (updateTimer !== null) clearTimer(updateTimer);
+    updateTimer = null;
+  };
+  function scheduleUpdateCheck() {
+    clearUpdateTimer();
+    if (!active || !selfUpdate || !updateEnabled) return;
+    updateTimer = setTimer(() => { updateTimer = null; void checkSelfUpdate(false); }, UPDATE_INTERVAL);
+    updateTimer?.unref?.();
+  }
+  // Automatic checks need the setting on; the button is an explicit request and always runs.
+  async function checkSelfUpdate(manual) {
+    if (!selfUpdate || !active || updateChecking || (!manual && !updateEnabled)) return snapshot();
+    updateChecking = true;
+    const epoch = generation;
+    selfState({ state: 'checking' });
+    publish();
+    let result = null;
+    try { result = await selfUpdate.check(); } catch { result = null; }
+    updateChecking = false;
+    if (!active || generation !== epoch) return snapshot();
+    if (!manual && !updateEnabled) { selfState({ state: 'disabled', available: false }); publish(); return snapshot(); }
+    const ok = result?.state === 'ok' && typeof result.latest === 'string';
+    selfState({ latest: ok ? result.latest : null, available: ok && result.available === true, checkedAt: now(), state: ok ? 'ok' : 'failed' });
+    scheduleUpdateCheck();
+    publish();
+    return snapshot();
+  }
+  function setUpdateCheckEnabled(enabled) {
+    if (!selfUpdate) return snapshot();
+    updateEnabled = enabled === true;
+    if (!updateEnabled) {
+      clearUpdateTimer();
+      selfState({ state: 'disabled', available: false });
+      if (active) publish();
+    } else if (active) {
+      if (view.selfUpdate.state === 'disabled') selfState({ state: 'unchecked' });
+      void checkSelfUpdate(false);
+    }
+    return snapshot();
+  }
   async function start() {
     if (!active) {
       active = true;
@@ -187,7 +234,8 @@ export function createController({
     ++generation;
     ++readVersion;
     cancelTimer();
+    clearUpdateTimer();
   }
 
-  return { snapshot, refresh, startManual: () => beginRun(true), startAutomatic, stopAutomatic, start, stop };
+  return { snapshot, refresh, startManual: () => beginRun(true), startAutomatic, stopAutomatic, start, stop, checkSelfUpdate: () => checkSelfUpdate(true), setUpdateCheckEnabled };
 }

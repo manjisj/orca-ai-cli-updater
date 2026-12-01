@@ -1,10 +1,11 @@
 import { createController } from './controller.mjs';
 import { createAdapter } from './runtime-adapter.mjs';
+import { createSelfUpdate } from './self-update.mjs';
 
 let active;
 let activationGeneration = 0;
 
-export function createWorker(adapterFactory = createAdapter) {
+export function createWorker(adapterFactory = createAdapter, selfUpdateFactory = () => null) {
 return async function activate(orca) {
   const activation = ++activationGeneration;
   active?.dispose();
@@ -13,8 +14,10 @@ return async function activate(orca) {
   if (activation !== activationGeneration) return { dispose() {} };
   let lastStatus = '';
   let settingsRevision = 0, disposed = false;
+  const selfUpdate = selfUpdateFactory();
   const controller = createController({
     ...adapter,
+    selfUpdate,
     onChange(snapshot) {
       orca.panels.post('updater.changed', snapshot);
       const latest = snapshot.days[0];
@@ -30,12 +33,22 @@ return async function activate(orca) {
   orca.panels.handle('updater.snapshot', () => controller.snapshot());
   orca.panels.handle('updater.refresh', () => controller.refresh());
   orca.panels.handle('updater.run', () => controller.startManual());
+  orca.panels.handle('updater.checkUpdate', () => controller.checkSelfUpdate());
   const applyAutomatic = async () => {
     const revision = ++settingsRevision;
     const enabled = await orca.settings.get('automaticEnabled');
     if (disposed || revision !== settingsRevision) return;
     if (enabled === true) controller.startAutomatic();
     else controller.stopAutomatic();
+  };
+  let updateRevision = 0;
+  const applyUpdateCheck = async () => {
+    if (!selfUpdate) return;
+    const revision = ++updateRevision;
+    let enabled = true;
+    try { enabled = (await orca.settings.get('updateCheckEnabled')) !== false; } catch { enabled = true; }
+    if (disposed || revision !== updateRevision) return;
+    controller.setUpdateCheckEnabled(enabled);
   };
   orca.panels.handle('updater.configure', async input => {
     if (!input || typeof input.automaticEnabled !== 'boolean' || Object.keys(input).some(key => key !== 'automaticEnabled')) throw new Error('자동 실행 설정 형식 오류');
@@ -48,21 +61,23 @@ return async function activate(orca) {
     return snapshot.message;
   });
   orca.commands.register('updater.run', () => controller.startManual());
-  const subscription = orca.settings.onDidChange(() => { void applyAutomatic().catch(() => orca.log('자동 실행 설정을 읽지 못했습니다.')); });
+  const subscription = orca.settings.onDidChange(() => { void applyAutomatic().catch(() => orca.log('자동 실행 설정을 읽지 못했습니다.')); void applyUpdateCheck().catch(() => {}); });
   const dispose = () => {
     disposed = true;
     ++settingsRevision;
+    ++updateRevision;
     subscription.dispose();
     controller.stop();
   };
   active = { dispose };
   await controller.start();
   await applyAutomatic();
+  await applyUpdateCheck();
   return { dispose };
 }
 }
 
-export default createWorker();
+export default createWorker(createAdapter, createSelfUpdate);
 
 export function deactivate() {
   ++activationGeneration;

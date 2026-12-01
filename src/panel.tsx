@@ -2,7 +2,7 @@ import {
   atom, Badge, Button, Callout, Card, EmptyState, Heading, plugin, read,
   Row, set, Stack, Text, type PanelContext
 } from 'orca'
-import type { DailyResult, ProviderResult, Snapshot } from './protocol'
+import type { DailyResult, ProviderResult, SelfUpdate, Snapshot } from './protocol'
 
 const snapshot = atom<Snapshot | null>(null)
 const pending = atom(false)
@@ -60,6 +60,27 @@ async function setAutomatic(enabled: boolean): Promise<void> {
   try { accept(await plugin.request('updater.configure', { automaticEnabled: enabled }), mount, version) }
   catch { if (isCurrent(mount)) set(error, '자동 업데이트 설정을 바꾸지 못했습니다. 새로고침으로 현재 상태를 확인하세요.') }
   finally { if (isCurrent(mount)) set(pending, false) }
+}
+
+async function checkUpdate(): Promise<void> {
+  if (read(pending) || !read(snapshot)) return
+  const mount = activeMount
+  if (!isCurrent(mount)) return
+  const version = eventVersion
+  set(pending, true)
+  set(error, null)
+  try { accept(await plugin.request('updater.checkUpdate'), mount, version) }
+  catch { if (isCurrent(mount)) set(error, '새 버전 확인 요청을 전달하지 못했습니다. 잠시 뒤 다시 시도하세요.') }
+  finally { if (isCurrent(mount)) set(pending, false) }
+}
+
+function selfUpdateText(info: SelfUpdate): string {
+  const head = `플러그인 ${info.current}`
+  if (info.state === 'checking') return `${head} · 새 버전 확인 중`
+  if (info.state === 'disabled') return `${head} · 새 버전 확인 꺼짐(플러그인 설정에서 켤 수 있습니다)`
+  if (info.state === 'failed') return `${head} · 새 버전 확인 실패(네트워크를 확인하세요)`
+  if (info.state === 'ok') return info.available ? `${head} · 새 버전 ${info.latest}` : `${head} · 최신 버전입니다`
+  return `${head} · 새 버전 확인 대기`
 }
 
 export function setup(ctx: PanelContext): () => void {
@@ -125,7 +146,10 @@ export default function Panel() {
       <Button icon="play" disabled={!value || value.busy || waiting} onPress={run}>지금 실행</Button>
       <Button variant="outline" icon="refresh" disabled={waiting} onPress={refresh}>새로고침</Button>
       <Button variant="outline" tone={!value ? 'neutral' : value.automaticEnabled ? 'success' : 'neutral'} icon={!value ? 'settings' : value.automaticEnabled ? 'check' : 'pause'} tooltip={!value ? '설정을 불러오는 중입니다' : value.automaticEnabled ? '눌러서 자동 실행 끄기' : '눌러서 자동 실행 켜기'} disabled={!value || waiting} onPress={() => setAutomatic(!value?.automaticEnabled)}>{!value ? '자동 실행' : value.automaticEnabled ? '자동 실행 켜짐' : '자동 실행 꺼짐'}</Button>
+      {value?.selfUpdate ? <Button variant="outline" icon="download" tooltip="공개 저장소에서 이 플러그인의 새 버전이 있는지 확인합니다(설치하지 않습니다)" disabled={waiting || value.selfUpdate.state === 'checking'} onPress={checkUpdate}>업데이트 확인</Button> : null}
     </Row>
+    {value?.selfUpdate ? <Text muted size="xs">{selfUpdateText(value.selfUpdate)}</Text> : null}
+    {value?.selfUpdate?.available ? <Callout tone="accent" icon="download" title="플러그인 새 버전">새 버전 {value.selfUpdate.latest}이(가) 있습니다(현재 {value.selfUpdate.current}). 자동으로 설치하지 않습니다. 터미널에서 orca plugin list 로 이 플러그인의 키를 확인한 뒤 orca plugin update 키 를 실행하세요. Orca는 권한이 늘지 않는 업데이트를 추가 승인 없이 설치하고, 새 코드는 이 플러그인과 같은 계정 권한으로 실행되므로 저장소의 변경 내용을 확인한 뒤 업데이트하세요.</Callout> : null}
     {issue ? <Callout tone="danger" title="연결 확인">{issue}</Callout> : null}
     {value?.message ? <Text size="sm">{value.message}</Text> : null}
     {value && !value.automaticEnabled ? <Callout tone="warning">자동 업데이트가 꺼져 있습니다. 수동 검사는 실행할 수 있습니다.</Callout> : null}
