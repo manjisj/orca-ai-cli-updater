@@ -1,6 +1,6 @@
 # AI CLI Updater for Orca
 
-**English summary.** An Orca plugin for Windows that updates your installed **Codex** and **Claude Code** CLIs once a day by running their own official `update` commands. It starts no model session, shows a per-day result panel (before/after version, status, reason), and also offers a manual "run now". Automatic updating is **off by default**. It is an unofficial, personal-use tool and is not affiliated with OpenAI, Anthropic, or Orca.
+**English summary.** An Orca plugin for Windows that updates your installed **Codex** and **Claude Code** CLIs once a day by running their own official `update` commands. It starts no model session, shows a per-day result panel (before/after version, status, reason), and also offers a manual "run now". Automatic updating is **off by default**. It is an unofficial, personal-use tool and is not affiliated with OpenAI, Anthropic, or Orca. Requirements: Windows x64, Orca 1.4.248 or newer, natively installed CLIs. **The plugin UI and this documentation are mostly in Korean.** It runs with your Windows account's permissions (`trusted-worker`), so read the code before approving it.
 
 ---
 
@@ -19,12 +19,13 @@ Orca 안에서 설치된 Codex·Claude Code CLI를 **하루 한 번** 공식 `up
 
 - 강제 교체·재설치·롤백, 실행 중인 에이전트 종료는 하지 않습니다. 교체·거부 판단은 각 CLI의 공식 업데이트 명령에 맡깁니다.
 - 로그인·인증 정보, 대화, 모델 설정을 읽거나 저장하지 않습니다. 명령의 원시 출력은 저장하지 않고 판정된 결과만 기록합니다.
-- 전역 PATH·실행 정책·사용자 설정을 바꾸지 않습니다.
+- 이 플러그인 자체는 전역 PATH·실행 정책·사용자 설정을 바꾸지 않습니다. 다만 각 CLI의 `update` 명령은 공급자의 자체 설치기를 쓰므로 그 과정에서 사용자 PATH가 바뀔 수 있습니다.
 
 ## 요구 사항
 
-- Windows (Windows 전용입니다.)
+- Windows x64 (Windows 전용입니다. Codex 검증이 `x86_64-pc-windows-msvc` 배포만 가정합니다.)
 - Orca 1.4.248 이상 (`orca-plugin.json`의 `engines.orca`)
+- 자동 실행의 "오늘 Orca 시작" 판단은 Orca가 `%LOCALAPPDATA%\Programs\orca\Orca.exe`에 설치된 경우를 기준으로 합니다. 다른 위치에 설치했다면 자동 실행이 동작하지 않을 수 있습니다(수동 **지금 실행**은 가능).
 - 네이티브 설치된 CLI. 설치 위치와 공급자 서명이 일치하는 경우에만 업데이트합니다.
   - Codex: `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe` 또는 `%USERPROFILE%\.codex\packages\standalone\current\bin\codex.exe`
   - Claude Code: `%USERPROFILE%\.local\bin\claude.exe`
@@ -33,7 +34,7 @@ Orca 안에서 설치된 Codex·Claude Code CLI를 **하루 한 번** 공식 `up
 ## 설치
 
 ```powershell
-# GitHub 저장소에서 (저장소 주소로 바꿔 쓰세요)
+# GitHub 저장소에서
 orca plugin install manjisj/orca-ai-cli-updater
 
 # 또는 받아 둔 폴더에서
@@ -42,11 +43,25 @@ orca plugin install <이 폴더의 절대 경로>
 
 이 플러그인은 `trusted-worker`로 동작합니다(아래 보안 참고). 설치할 때 Orca가 요구 권한과 지문을 보여 주며, 내용을 확인한 뒤 `--approve <지문>`으로 다시 실행해야 설치됩니다.
 
+설치 뒤 Orca의 플러그인 설정에서 **하루 한 번 자동 업데이트**를 켜면 자동 실행됩니다(기본은 꺼짐). 하루 한 번, 그날 Orca를 시작했거나 오전 8시가 지난 뒤에 처리합니다. 켜지 않아도 패널의 **지금 실행**으로 수동 업데이트할 수 있습니다.
+
+### 제거
+
+```powershell
+orca plugin list                      # 이 플러그인의 키를 확인
+orca plugin uninstall <플러그인 키>
+```
+
+기록까지 지우려면 Orca를 종료한 뒤 `%LOCALAPPDATA%\OrcaPersonalTools\AiCliUpdater\` 폴더를 삭제하세요. 이 폴더에는 이 플러그인의 상태와 결과 로그만 있습니다.
+
 ## 보안과 신뢰
 
 - `trusted-worker`는 **내 Windows 계정 권한**으로 별도 Node.js 프로세스를 실행합니다. 코드를 읽어 보고 신뢰할 때만 설치하세요. 코드는 `runtime/`(실행기)와 `src/`(워커·패널)뿐이며 모두 이 저장소에 있습니다.
-- 실행하는 외부 명령은 서명이 확인된 Codex·Claude Code의 `update`와 버전 조회뿐이며, 인수는 고정 배열로 전달하고 셸을 거치지 않습니다. 업데이트마다 180초·출력 64KiB 제한이 있습니다.
-- 자식 프로세스에는 Windows 기본 경로·사용자 홈·임시 폴더 등 **최소 환경**만 전달합니다. API 키 등 비밀 환경 변수와 `CODEX_HOME`·`CLAUDE_CONFIG_DIR`는 전달하지 않습니다.
+- 실행하는 외부 프로그램은 다음과 같습니다. 인수는 고정 배열로 전달하고 셸을 거치지 않습니다. 업데이트마다 180초·출력 64KiB 제한이 있습니다.
+  - 서명이 확인된 Codex·Claude Code의 `update`와 `--version`
+  - `powershell.exe`(Windows 시스템 폴더): 설치 파일 서명·경로 검사, 로컬 날짜·시간대·Orca 실행 시점 조회, 사용자 폴더 위치 조회
+  - `taskkill.exe`(Windows 시스템 폴더): 제한 시간·출력 한도를 넘었을 때 이 플러그인이 시작한 업데이트 프로세스 트리만 종료
+- 자식 프로세스에는 Windows 기본 경로·사용자 홈·임시 폴더 등 **최소 환경**만 전달합니다. API 키 등 비밀 환경 변수와 `CODEX_HOME`·`CLAUDE_CONFIG_DIR`는 전달하지 않습니다. `HTTP_PROXY`·`HTTPS_PROXY`도 전달하지 않으므로 프록시가 필요한 환경에서는 업데이트가 실패할 수 있습니다.
 - 상태와 로그는 `%LOCALAPPDATA%\OrcaPersonalTools\AiCliUpdater\`에 저장합니다. 폴더 이름은 이 도구의 원래 개발 환경에서 온 것이며 코드에 고정돼 있습니다.
 
 ## 알려진 한계
@@ -54,6 +69,10 @@ orca plugin install <이 폴더의 절대 경로>
 - 공급자 CLI의 업데이트 출력 문구를 **엄격하게** 해석합니다. 공급자가 문구를 바꾸면 실제로는 성공해도 `실패`로 표시될 수 있습니다. (예: Claude Code 2.1.326에서 진행 줄 끝이 `...`에서 `…`로 바뀌어 한 번 수정했습니다.) 이런 경우 이슈로 알려 주세요.
 - 확인한 버전은 Codex 0.167.0, Claude Code 2.1.327(2026년 11월)입니다. 다른 버전은 확인하지 않았습니다.
 - 패널 시험은 모의 응답으로 합니다. 실제 업데이트를 실행하는 자동 시험은 없습니다.
+- 지원하는 방식으로 설치된 CLI가 하나도 없으면 그날은 실패로 기록됩니다.
+- 시간 초과나 비정상 종료가 업데이트 도중에 나면 `updater.lock`이나 미완료 시도가 남아 이후 자동·수동 실행이 건너뛰어질 수 있습니다. 아직 패널에 복구 기능이 없습니다. 이때는 `codex`/`claude` 업데이트가 실제로 돌고 있지 않은지 확인한 뒤, Orca를 종료하고 `%LOCALAPPDATA%\OrcaPersonalTools\AiCliUpdater\` 폴더를 삭제하면 처음 상태로 돌아갑니다(기록도 지워집니다). 계속되면 이슈로 알려 주세요.
+- 설치·서명·경로·버전 확인이 하나라도 실패하면 이유가 한 문장으로만 표시되어 원인(경로, 서명, 안티바이러스 등)을 가려내기 어렵습니다.
+- 화면 문구와 날짜 형식은 한국어(`ko-KR`)로 고정돼 있습니다.
 
 ## 개발과 확인
 
